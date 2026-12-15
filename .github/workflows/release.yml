@@ -1,0 +1,112 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+jobs:
+  # The release is created exactly once, here, and its id is handed to the
+  # build matrix below. Letting each matrix job find-or-create the release
+  # instead lets two jobs race and create two release objects for the same
+  # tag, which silently splits the installers across them.
+  create-release:
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    outputs:
+      release_id: ${{ steps.create.outputs.release_id }}
+    steps:
+      - uses: actions/checkout@v4.2.2
+
+      - name: Create draft release
+        id: create
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # workflow_dispatch has no tag, so fall back to the version in
+          # tauri.conf.json rather than tagging the branch name.
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            tag="${{ github.ref_name }}"
+          else
+            tag="v$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' apps/contributor/src-tauri/tauri.conf.json | head -1)"
+          fi
+          echo "Using tag: $tag"
+
+          notes="See the assets below to download this version."
+          if [ -f RELEASE_NOTES.md ]; then
+            notes="$(cat RELEASE_NOTES.md)"
+            version="${tag#v}"
+            if ! grep -qF "$version" RELEASE_NOTES.md; then
+              echo "::warning::RELEASE_NOTES.md does not mention $version — check it describes this release before publishing."
+            fi
+          fi
+
+          # Reuse an existing release for this tag if one is already there, so a
+          # re-run does not add a second release alongside the first.
+          id=$(gh api "repos/${{ github.repository }}/releases?per_page=100" \
+                 --jq ".[] | select(.tag_name == \"$tag\") | .id" | head -1)
+
+          if [ -z "$id" ]; then
+            id=$(jq -n \
+                   --arg tag "$tag" \
+                   --arg name "Forest Data Harmonizer $tag" \
+                   --arg body "$notes" \
+                   '{tag_name:$tag, name:$name, body:$body, draft:true, prerelease:false}' \
+                 | gh api --method POST "repos/${{ github.repository }}/releases" \
+                     --input - --jq .id)
+            echo "Created release $id"
+          else
+            echo "Reusing existing release $id — body left as it is."
+          fi
+
+          echo "release_id=$id" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: create-release
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            args: '--target aarch64-apple-darwin'
+          - platform: macos-latest
+            args: '--target x86_64-apple-darwin'
+          - platform: ubuntu-22.04
+            args: ''
+          - platform: windows-latest
+            args: ''
+
+    runs-on: ${{ matrix.platform }}
+
+    steps:
+      - uses: actions/checkout@v4.2.2
+
+      - name: Install Linux dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: '. -> target'
+
+      - name: Build and upload to the release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: apps/contributor/src-tauri
+          releaseId: ${{ needs.create-release.outputs.release_id }}
+          args: ${{ matrix.args }}
