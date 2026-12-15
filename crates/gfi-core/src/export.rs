@@ -5,7 +5,7 @@ use std::path::Path;
 use thiserror::Error;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const SCHEMA_VERSION: &str = "gfb3-v1";
+pub const SCHEMA_VERSION: &str = "gfi-v1";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BuildKind {
@@ -72,14 +72,14 @@ pub fn coerce_status_to_int(lf: LazyFrame) -> LazyFrame {
     lf.with_columns([col("Status").cast(DataType::Int32)])
 }
 
-/// Build the output filename with the appropriate draft suffix.
-pub fn draft_filename(base_name: &str, ext: &str) -> String {
-    format!("{}_DRAFT.{}", base_name, ext)
+/// Draft filename for the single-inventory GFI tree table.
+pub fn gfi_single_draft_filename(base_name: &str, ext: &str) -> String {
+    format!("{}_GFI_SINGLE_DRAFT.{}", base_name, ext)
 }
 
-/// Draft filename for paired-census GFB3 exports.
-pub fn gfb3_draft_filename(base_name: &str, ext: &str) -> String {
-    format!("{}_GFB3_DRAFT.{}", base_name, ext)
+/// Draft filename for paired-census GFI exports.
+pub fn gfi_draft_filename(base_name: &str, ext: &str) -> String {
+    format!("{}_GFI_DRAFT.{}", base_name, ext)
 }
 
 /// Draft filename for the plot-level summary table.
@@ -103,6 +103,7 @@ pub fn dataset_summary_filename(base_name: &str, ext: &str) -> String {
 pub fn write_csv(mut df: DataFrame, path: &Path, provenance: &Provenance) -> Result<(), ExportError> {
     let file = std::fs::File::create(path)?;
     CsvWriter::new(file)
+        .with_float_precision(Some(15))
         .finish(&mut df)
         .map_err(ExportError::Polars)?;
     write_provenance_sidecar(path, provenance)
@@ -112,6 +113,7 @@ pub fn write_csv(mut df: DataFrame, path: &Path, provenance: &Provenance) -> Res
 pub fn write_csv_plain(mut df: DataFrame, path: &Path) -> Result<(), ExportError> {
     let file = std::fs::File::create(path)?;
     CsvWriter::new(file)
+        .with_float_precision(Some(15))
         .finish(&mut df)
         .map_err(ExportError::Polars)
 }
@@ -152,6 +154,7 @@ pub fn write_tsv_plain(mut df: DataFrame, path: &Path) -> Result<(), ExportError
     let file = std::fs::File::create(path)?;
     CsvWriter::new(file)
         .with_separator(b'\t')
+        .with_float_precision(Some(15))
         .finish(&mut df)
         .map_err(ExportError::Polars)
 }
@@ -242,18 +245,48 @@ pub fn write_xlsx(df: DataFrame, path: &Path, provenance: &Provenance) -> Result
     wb.save(path).map_err(|e| ExportError::Xlsx(e.to_string()))
 }
 
+fn is_missing_token(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "" | "na" | "n/a" | "nan" | "null" | "none" | "nil" | "nd" | "."
+    )
+}
+
+fn strip_wrapping_quotes(s: &str) -> &str {
+    let t = s.trim();
+    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    }
+}
+
+fn write_plain_string(
+    ws: &mut rust_xlsxwriter::Worksheet,
+    row: u32,
+    col: u16,
+    s: &str,
+) -> Result<(), ExportError> {
+    let s = strip_wrapping_quotes(s);
+    if is_missing_token(s) {
+        return Ok(());
+    }
+    ws.write_string(row, col, s)
+        .map(|_| ())
+        .map_err(|e| ExportError::Xlsx(e.to_string()))
+}
+
 fn write_any_value(
     ws: &mut rust_xlsxwriter::Worksheet,
     row: u32,
     col: u16,
     val: AnyValue<'_>,
 ) -> Result<(), ExportError> {
-    // Prefer typed writers. For strings use str_value() — AnyValue's Display
-    // wraps Utf8 values in quotes (e.g. `"alive"`), which would land in the cell.
+    // Prefer typed writers. Never use Display — it wraps Utf8 values in quotes.
     let r = match val {
         AnyValue::Null => return Ok(()),
-        AnyValue::Float64(v) => ws.write_number(row, col, v),
-        AnyValue::Float32(v) => ws.write_number(row, col, f64::from(v)),
+        AnyValue::Float64(v) if v.is_finite() => ws.write_number(row, col, v),
+        AnyValue::Float32(v) if v.is_finite() => ws.write_number(row, col, f64::from(v)),
         AnyValue::Int64(v) => ws.write_number(row, col, v as f64),
         AnyValue::Int32(v) => ws.write_number(row, col, f64::from(v)),
         AnyValue::Int16(v) => ws.write_number(row, col, f64::from(v)),
@@ -263,10 +296,12 @@ fn write_any_value(
         AnyValue::UInt16(v) => ws.write_number(row, col, f64::from(v)),
         AnyValue::UInt8(v) => ws.write_number(row, col, f64::from(v)),
         AnyValue::Boolean(v) => ws.write_boolean(row, col, v),
-        AnyValue::String(_) | AnyValue::StringOwned(_) => {
-            ws.write_string(row, col, val.str_value().as_ref())
+        AnyValue::String(s) => return write_plain_string(ws, row, col, s),
+        AnyValue::StringOwned(s) => return write_plain_string(ws, row, col, s.as_str()),
+        other => {
+            let raw = other.str_value();
+            return write_plain_string(ws, row, col, raw.as_ref());
         }
-        other => ws.write_string(row, col, other.str_value().as_ref()),
     };
     r.map(|_| ()).map_err(|e| ExportError::Xlsx(e.to_string()))
 }
@@ -284,7 +319,7 @@ mod tests {
             Column::from(Series::new("Status".into(), &["alive", "snag"])),
         ])
         .unwrap();
-        let path = std::env::temp_dir().join("gfb3_xlsx_quote_test.xlsx");
+        let path = std::env::temp_dir().join("gfi_xlsx_quote_test.xlsx");
         write_xlsx(df, &path, &Provenance::new_draft("test")).unwrap();
 
         let mut wb = calamine::open_workbook_auto(&path).unwrap();
@@ -296,5 +331,27 @@ mod tests {
         assert_eq!(p1, "P1", "PlotID cell should be bare P1, got {p1:?}");
         assert_eq!(alive, "alive", "Status cell should be bare alive, got {alive:?}");
         assert!(!p1.starts_with('"') && !alive.starts_with('"'));
+    }
+
+    #[test]
+    fn xlsx_strips_embedded_quotes_and_na() {
+        use calamine::Reader;
+
+        let df = DataFrame::new(vec![
+            Column::from(Series::new("PlotID".into(), &["\"LT94\""])),
+            Column::from(Series::new("DBH".into(), &["NA"])),
+        ])
+        .unwrap();
+        let path = std::env::temp_dir().join("gfi_xlsx_strip_quote_test.xlsx");
+        write_xlsx(df, &path, &Provenance::new_draft("test")).unwrap();
+
+        let mut wb = calamine::open_workbook_auto(&path).unwrap();
+        let range = wb.worksheet_range("data").unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        let p1 = range.get((1, 0)).unwrap().to_string();
+        assert_eq!(p1, "LT94", "quoted PlotID should be written bare, got {p1:?}");
+        let dbh = range.get((1, 1)).map(|c| c.to_string()).unwrap_or_default();
+        assert!(dbh.is_empty() || dbh == "null", "NA DBH should be an empty cell, got {dbh:?}");
     }
 }

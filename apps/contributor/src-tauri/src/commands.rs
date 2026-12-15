@@ -2,38 +2,60 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use tauri::command;
 
-use gfb3_core::export::{
-    coerce_status_to_int, dataset_summary_filename, draft_filename, gfb3_draft_filename,
+use gfi_core::export::{
+    coerce_status_to_int, dataset_summary_filename, gfi_single_draft_filename, gfi_draft_filename,
     plots_summary_filename, write_csv, write_parquet, write_xlsx, Provenance,
 };
-use gfb3_core::gfb2::gfb3_to_gfb2;
-use gfb3_core::log::CurationLog;
-use gfb3_core::mapping::{
-    CensusType, ColumnMapping, ContributorMapping, DatasetMetadata, DbhUnit, StatusRemap,
+use gfi_core::gfi_single::gfi_to_single;
+use gfi_core::log::CurationLog;
+use gfi_core::mapping::{
+    CensusType, ColumnMapping, ContributorMapping, DatasetMetadata, DbhUnit, PaUnit, StatusRemap,
 };
-use gfb3_core::reader::{dataframe_preview, read_file};
-use gfb3_core::schema::{
-    gfb2_export_columns, gfb3_export_columns, select_export_columns, with_expan, with_plot_yr,
-    ExpanSpec, GateErrorItem, Gfb3Field, InputGate,
+use gfi_core::reader::{dataframe_preview, list_sheets, read_table};
+use gfi_core::schema::{
+    gfi_single_export_columns, gfi_single_hidden_columns, gfi_export_columns, pa_looks_like_square_meters,
+    select_export_columns, with_expan, with_pa_hectares, with_plot_yr, ExpanSpec, GateErrorItem,
+    GfiField, InputGate,
 };
-use gfb3_core::summary::{build_dataset_summary, build_plots_summary};
-use gfb3_core::tnrs::{
-    build_species_entries, build_tnrs_request, parse_tnrs_response, tnrs_url, TnrsResultRow,
+use gfi_core::summary::{build_dataset_summary, build_plots_summary};
+use gfi_core::tnrs::{
+    build_species_entries, build_tnrs_request, clean_species_label, parse_tnrs_response, tnrs_url,
+    TnrsResultRow, TNRS_BATCH_LIMIT,
 };
-use gfb3_core::transform::{
-    apply_column_mapping, apply_field_exprs, apply_status_remap, derive_status_column,
+use gfi_core::transform::{
+    apply_column_mapping, apply_field_exprs, apply_status_remap, derive_status_column, join_lookup,
     melt_wide_to_long, prepare_mapped_frame, scale_dbh_mm_to_cm, DeriveStatusSummary, FieldExpr,
+    LookupValueCast,
 };
-use gfb3_core::diagnostic::{
+use gfi_core::diagnostic::{
     build_diagnostic_report, write_diagnostic_html, write_diagnostic_pdf, DiagnosticReport,
 };
-use gfb3_core::validation::{
-    drop_anchor_rows, drop_invalid_rows, nullify_dead_dbh, recode_unknown_status, sort_for_lag,
-    validate, ValidateOptions, ValidationReport,
+use gfi_core::validation::{
+    drop_anchor_rows, drop_invalid_rows, nullify_dead_dbh, recode_alive_null_dbh,
+    recode_unknown_status, sort_for_lag, validate, ValidateOptions, ValidationReport,
 };
-use polars::prelude::{AnyValue, DataFrame, DataType, IntoLazy, JoinArgs, JoinType, col as pcol};
+use polars::prelude::{AnyValue, Column, DataFrame, DataType, IntoLazy, NamedFrom, Series};
 
 use crate::state::{AppState, SessionState};
+
+/// Debug builds of Polars and the geometry tests use deep stacks. The Tokio
+/// worker that runs Tauri commands is too small and aborts with a stack overflow.
+fn call_with_stack<T: Send + 'static>(
+    name: &str,
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let name = name.to_string();
+    match std::thread::Builder::new()
+        .name(name.clone())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(work)
+        .map_err(|e| format!("could not start {name}: {e}"))?
+        .join()
+    {
+        Ok(result) => result,
+        Err(_) => Err(format!("{name} stopped unexpectedly")),
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Step 0: Load file + structural gate
@@ -49,22 +71,38 @@ pub struct LoadResult {
     pub gate_errors: Vec<GateErrorItem>,
     /// Fuzzy-suggested column mappings for the mapping step.
     pub suggested_mappings: Vec<SuggestedMapping>,
+    /// Workbook sheet names. Empty for CSV, TXT, and Parquet.
+    pub sheets: Vec<String>,
+    /// Sheet that was loaded. Null when the file has no sheets.
+    pub active_sheet: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct SuggestedMapping {
     pub source_column: String,
     /// None when no suggestion could be made.
-    pub suggested_gfb3_field: Option<String>,
+    pub suggested_gfi_field: Option<String>,
 }
 
 #[command]
 pub async fn load_file(
     state: tauri::State<'_, AppState>,
     path: String,
+    sheet: Option<String>,
 ) -> Result<LoadResult, String> {
     let file_path = std::path::Path::new(&path);
-    let df = read_file(file_path).map_err(|e| e.to_string())?;
+    let sheets = list_sheets(file_path).map_err(|e| e.to_string())?;
+    let requested = sheet
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let df = read_table(file_path, requested.as_deref()).map_err(|e| e.to_string())?;
+    let active_sheet = if sheets.is_empty() {
+        None
+    } else {
+        Some(requested.unwrap_or_else(|| sheets[0].clone()))
+    };
 
     let gate_errors: Vec<GateErrorItem> = InputGate::check(&df)
         .into_iter()
@@ -94,7 +132,7 @@ pub async fn load_file(
                 });
             SuggestedMapping {
                 source_column: col.clone(),
-                suggested_gfb3_field: field,
+                suggested_gfi_field: field,
             }
         })
         .collect();
@@ -117,6 +155,8 @@ pub async fn load_file(
         preview_rows,
         gate_errors,
         suggested_mappings,
+        sheets,
+        active_sheet,
     })
 }
 
@@ -127,7 +167,7 @@ pub async fn load_file(
 #[derive(Debug, Deserialize)]
 pub struct ColumnMappingInput {
     pub source_column: String,
-    /// Valid Gfb3Field debug names: "PlotId", "TreeId", "Yr", "PrevYr",
+    /// Valid GfiField debug names: "PlotId", "TreeId", "Yr", "PrevYr",
     /// "Status", "Dbh", "Species", "Dsn".
     pub target_field: String,
 }
@@ -135,7 +175,7 @@ pub struct ColumnMappingInput {
 #[derive(Debug, Deserialize)]
 pub struct StatusRemapInput {
     pub source_value: String,
-    /// GFB3 code: "0", "1", "2", or "9".
+    /// GFI code: "0", "1", "2", or "9".
     pub target_code: String,
     pub note: Option<String>,
 }
@@ -153,6 +193,9 @@ pub struct MetadataInput {
     pub census_years: Vec<u32>,
     /// "single" or "multi" (defaults to multi)
     pub census_type: Option<String>,
+    /// "auto" | "hectares" | "square_meters"
+    #[serde(default)]
+    pub pa_unit: Option<String>,
 }
 
 fn metadata_from_input(
@@ -171,12 +214,21 @@ fn metadata_from_input(
         coordinate_crs: None,
         census_years: meta.census_years,
         census_type,
+        pa_unit: parse_pa_unit(meta.pa_unit.as_deref()),
+    }
+}
+
+fn parse_pa_unit(raw: Option<&str>) -> PaUnit {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("hectares" | "ha") => PaUnit::Hectares,
+        Some("square_meters" | "m2" | "m²") => PaUnit::SquareMeters,
+        _ => PaUnit::Auto,
     }
 }
 
 #[derive(Debug, Deserialize)]
 pub struct ApplyMappingRequest {
-    pub gfb3_dsn: String,
+    pub gfi_dsn: String,
     pub column_mappings: Vec<ColumnMappingInput>,
     pub status_remaps: Vec<StatusRemapInput>,
     pub metadata: MetadataInput,
@@ -200,8 +252,8 @@ pub async fn apply_mapping(
         .column_mappings
         .into_iter()
         .map(|m| {
-            let field = parse_gfb3_field(&m.target_field)
-                .ok_or_else(|| format!("unknown GFB3 field '{}'", m.target_field))?;
+            let field = parse_gfi_field(&m.target_field)
+                .ok_or_else(|| format!("unknown GFI field '{}'", m.target_field))?;
             Ok(ColumnMapping {
                 source_column: m.source_column,
                 target_field: field,
@@ -231,7 +283,7 @@ pub async fn apply_mapping(
     let metadata = metadata_from_input(request.metadata, dbh_unit, census_type);
 
     let mapping = ContributorMapping {
-        gfb3_dsn: request.gfb3_dsn.clone(),
+        gfi_dsn: request.gfi_dsn.clone(),
         column_mappings: col_mappings.clone(),
         status_remaps: status_remaps.clone(),
         needs_pivot: false,
@@ -240,7 +292,7 @@ pub async fn apply_mapping(
     };
 
     let lf = session.raw_df.clone().lazy();
-    let lf = apply_column_mapping(lf, &col_mappings, &request.gfb3_dsn);
+    let lf = apply_column_mapping(lf, &col_mappings, &request.gfi_dsn);
 
     let remap_pairs: Vec<(String, String)> = status_remaps
         .iter()
@@ -311,7 +363,7 @@ pub async fn get_status_vocab(
             .and_then(|m| {
                 m.column_mappings
                     .iter()
-                    .find(|c| c.target_field == Gfb3Field::Status)
+                    .find(|c| c.target_field == GfiField::Status)
                     .map(|c| c.source_column.clone())
             })
             .unwrap_or_else(|| "Status".to_string());
@@ -374,59 +426,62 @@ pub async fn run_validation(
     state: tauri::State<'_, AppState>,
     locale: Option<String>,
 ) -> Result<ValidateStepResult, String> {
+    let (df, census_type, dataset_name) = {
+        let guard = state.session.lock().unwrap();
+        let session = guard.as_ref().ok_or("no file loaded")?;
+        let df = session
+            .mapped_df
+            .as_ref()
+            .ok_or("column mapping not applied — call apply_mapping first")?
+            .clone();
+        let census_type = session
+            .mapping
+            .as_ref()
+            .map(|m| m.metadata.census_type)
+            .unwrap_or_else(|| {
+                // Diagnose mode: infer from lag columns when no mapping metadata exists.
+                let names = df.get_column_names();
+                let has_prev = names.iter().any(|c| c.as_str() == "PrevYR")
+                    || names.iter().any(|c| c.as_str() == "PrevDBH");
+                if has_prev {
+                    CensusType::Multi
+                } else {
+                    CensusType::Single
+                }
+            });
+        let dataset_name = session
+            .mapping
+            .as_ref()
+            .map(|m| m.gfi_dsn.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                std::path::Path::new(&session.file_path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("dataset")
+                    .to_string()
+            });
+        (df, census_type, dataset_name)
+    };
+
+    let locale = locale.unwrap_or_else(|| "en".into());
+    let (report, diagnostic) = call_with_stack("gfi-validate", move || {
+        let report = validate(df.clone().lazy(), ValidateOptions { census_type })
+            .map_err(|e| e.to_string())?;
+        let diagnostic = build_diagnostic_report(
+            &df,
+            census_type,
+            &dataset_name,
+            None,
+            None,
+            &locale,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok((report, diagnostic))
+    })?;
+
     let mut guard = state.session.lock().unwrap();
     let session = guard.as_mut().ok_or("no file loaded")?;
-
-    let df = session
-        .mapped_df
-        .as_ref()
-        .ok_or("column mapping not applied — call apply_mapping first")?;
-
-    let census_type = session
-        .mapping
-        .as_ref()
-        .map(|m| m.metadata.census_type)
-        .unwrap_or_else(|| {
-            // Diagnose mode: infer from lag columns when no mapping metadata exists.
-            let names = df.get_column_names();
-            let has_prev = names.iter().any(|c| c.as_str() == "PrevYR")
-                || names.iter().any(|c| c.as_str() == "PrevDBH");
-            if has_prev {
-                CensusType::Multi
-            } else {
-                CensusType::Single
-            }
-        });
-
-    let dataset_name = session
-        .mapping
-        .as_ref()
-        .map(|m| m.gfb3_dsn.clone())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            std::path::Path::new(&session.file_path)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("dataset")
-                .to_string()
-        });
-
-    let report = validate(
-        df.clone().lazy(),
-        ValidateOptions { census_type },
-    )
-    .map_err(|e| e.to_string())?;
-
-    let diagnostic = build_diagnostic_report(
-        df,
-        census_type,
-        &dataset_name,
-        None,
-        None,
-        locale.as_deref().unwrap_or("en"),
-    )
-    .map_err(|e| e.to_string())?;
-
     session.validation_report = Some(report.clone());
     session.diagnostic_report = Some(diagnostic.clone());
     Ok(ValidateStepResult {
@@ -487,7 +542,7 @@ pub struct ExportRequest {
     pub output_dir: String,
     pub base_name: String,
     pub formats: Vec<String>,
-    /// Multi-census: drop Status ≠ 0 before GFB2 export (default true).
+    /// Multi-census: drop Status ≠ 0 before GFI export (default true).
     #[serde(default = "default_true")]
     pub keep_alive_only: bool,
     /// Fixed-area plots → EXPAN = 1/PA (default true).
@@ -525,7 +580,7 @@ pub async fn export(
     let dsn = session
         .mapping
         .as_ref()
-        .map(|m| m.gfb3_dsn.as_str())
+        .map(|m| m.gfi_dsn.as_str())
         .unwrap_or("dataset");
 
     let census_type = session
@@ -538,13 +593,25 @@ pub async fn export(
     let cleaned = {
         let lf = mapped_df.clone().lazy();
         let lf = recode_unknown_status(lf);
+        let lf = recode_alive_null_dbh(lf);
         let lf = nullify_dead_dbh(lf);
         let lf = drop_invalid_rows(lf, census_type);
         sort_for_lag(lf)
     };
 
-    // Keep a Status-bearing frame for summaries (before GFB2 strips Status).
+    // Keep a Status-bearing frame for summaries (before GFI strips Status).
     let cleaned_df = cleaned.collect().map_err(|e| e.to_string())?;
+    let pa_unit = session
+        .mapping
+        .as_ref()
+        .map(|m| m.metadata.pa_unit)
+        .unwrap_or_default();
+    let convert_m2 = match pa_unit {
+        PaUnit::SquareMeters => true,
+        PaUnit::Hectares => false,
+        PaUnit::Auto => pa_looks_like_square_meters(&cleaned_df),
+    };
+    let cleaned_df = with_pa_hectares(cleaned_df, convert_m2).map_err(|e| e.to_string())?;
     let expan_spec = if request.fixed_area {
         ExpanSpec::FixedArea
     } else if let Some(v) = request.constant_expan {
@@ -554,7 +621,7 @@ pub async fn export(
     };
     let cleaned_df = with_expan(cleaned_df, expan_spec).map_err(|e| e.to_string())?;
 
-    let gfb2_df = gfb3_to_gfb2(cleaned_df.clone().lazy(), request.keep_alive_only)
+    let gfi_single_df = gfi_to_single(cleaned_df.clone().lazy(), request.keep_alive_only)
         .map_err(|e| e.to_string())?;
 
     let selected: Vec<&str> = request
@@ -563,9 +630,9 @@ pub async fn export(
         .filter_map(|f| match f.as_str() {
             "csv" | "parquet" | "xlsx" => Some(f.as_str()),
             // Legacy aliases from older UI — treat as the base format.
-            "gfb3-csv" | "gfb3_csv" => Some("csv"),
-            "gfb3-parquet" | "gfb3_parquet" => Some("parquet"),
-            "gfb3-xlsx" | "gfb3_xlsx" => Some("xlsx"),
+            "gfi-csv" | "gfi_csv" => Some("csv"),
+            "gfi-parquet" | "gfi_parquet" => Some("parquet"),
+            "gfi-xlsx" | "gfi_xlsx" => Some("xlsx"),
             "fisi" => None, // removed product
             _ => None,
         })
@@ -585,12 +652,12 @@ pub async fn export(
                     | "parquet"
                     | "xlsx"
                     | "fisi"
-                    | "gfb3-csv"
-                    | "gfb3_csv"
-                    | "gfb3-parquet"
-                    | "gfb3_parquet"
-                    | "gfb3-xlsx"
-                    | "gfb3_xlsx"
+                    | "gfi-csv"
+                    | "gfi_csv"
+                    | "gfi-parquet"
+                    | "gfi_parquet"
+                    | "gfi-xlsx"
+                    | "gfi_xlsx"
             )
         }) {
             return Err(format!("unknown format '{u}'"));
@@ -598,13 +665,13 @@ pub async fn export(
         return Err("select at least one format (csv, parquet, or xlsx)".into());
     }
 
-    // Paired-census GFB3 (multi only)
-    let gfb3_df = if census_type == CensusType::Multi {
+    // Paired-census GFI (multi only)
+    let gfi_df = if census_type == CensusType::Multi {
         let lf = drop_anchor_rows(cleaned_df.clone().lazy());
         let lf = coerce_status_to_int(lf);
         let df = lf.collect().map_err(|e| e.to_string())?;
         let df = with_plot_yr(df).map_err(|e| e.to_string())?;
-        Some(select_export_columns(df, gfb3_export_columns()).map_err(|e| e.to_string())?)
+        Some(select_export_columns(df, gfi_export_columns(), &[]).map_err(|e| e.to_string())?)
     } else {
         None
     };
@@ -613,7 +680,7 @@ pub async fn export(
     let out_dir = std::path::Path::new(&request.output_dir);
     let mut written: Vec<String> = Vec::new();
 
-    let gfb2_write = select_export_columns(gfb2_df, gfb2_export_columns())
+    let gfi_single_write = select_export_columns(gfi_single_df, gfi_single_export_columns(), gfi_single_hidden_columns())
         .map_err(|e| e.to_string())?;
 
     let empty_meta = DatasetMetadata::default();
@@ -627,99 +694,67 @@ pub async fn export(
         build_dataset_summary(&cleaned_df, meta_ref, dsn).map_err(|e| e.to_string())?;
 
     for fmt in formats {
-        // Harmonized tree table (GFB2)
+        // Harmonized tree table (GFI) — format selection applies here only.
         match fmt {
             "csv" => {
-                let path = out_dir.join(draft_filename(&request.base_name, "csv"));
-                write_csv(gfb2_write.clone(), &path, &provenance)
-                    .map_err(|e| format!("gfb2 csv export failed: {e}"))?;
+                let path = out_dir.join(gfi_single_draft_filename(&request.base_name, "csv"));
+                write_csv(gfi_single_write.clone(), &path, &provenance)
+                    .map_err(|e| format!("gfi csv export failed: {e}"))?;
                 written.push(path.to_string_lossy().into_owned());
             }
             "parquet" => {
-                let path = out_dir.join(draft_filename(&request.base_name, "parquet"));
-                write_parquet(gfb2_write.clone(), &path, &provenance)
-                    .map_err(|e| format!("gfb2 parquet export failed: {e}"))?;
+                let path = out_dir.join(gfi_single_draft_filename(&request.base_name, "parquet"));
+                write_parquet(gfi_single_write.clone(), &path, &provenance)
+                    .map_err(|e| format!("gfi parquet export failed: {e}"))?;
                 written.push(path.to_string_lossy().into_owned());
             }
             "xlsx" => {
-                let path = out_dir.join(draft_filename(&request.base_name, "xlsx"));
-                write_xlsx(gfb2_write.clone(), &path, &provenance)
-                    .map_err(|e| format!("gfb2 xlsx export failed: {e}"))?;
+                let path = out_dir.join(gfi_single_draft_filename(&request.base_name, "xlsx"));
+                write_xlsx(gfi_single_write.clone(), &path, &provenance)
+                    .map_err(|e| format!("gfi xlsx export failed: {e}"))?;
                 written.push(path.to_string_lossy().into_owned());
             }
             _ => {}
         }
 
-        // plots_summary
-        match fmt {
-            "csv" => {
-                let path = out_dir.join(plots_summary_filename(&request.base_name, "csv"));
-                write_csv(plots_df.clone(), &path, &provenance)
-                    .map_err(|e| format!("plots_summary csv export failed: {e}"))?;
-                written.push(path.to_string_lossy().into_owned());
-            }
-            "parquet" => {
-                let path = out_dir.join(plots_summary_filename(&request.base_name, "parquet"));
-                write_parquet(plots_df.clone(), &path, &provenance)
-                    .map_err(|e| format!("plots_summary parquet export failed: {e}"))?;
-                written.push(path.to_string_lossy().into_owned());
-            }
-            "xlsx" => {
-                let path = out_dir.join(plots_summary_filename(&request.base_name, "xlsx"));
-                write_xlsx(plots_df.clone(), &path, &provenance)
-                    .map_err(|e| format!("plots_summary xlsx export failed: {e}"))?;
-                written.push(path.to_string_lossy().into_owned());
-            }
-            _ => {}
-        }
-
-        // dataset_summary
-        match fmt {
-            "csv" => {
-                let path = out_dir.join(dataset_summary_filename(&request.base_name, "csv"));
-                write_csv(dataset_df.clone(), &path, &provenance)
-                    .map_err(|e| format!("dataset_summary csv export failed: {e}"))?;
-                written.push(path.to_string_lossy().into_owned());
-            }
-            "parquet" => {
-                let path = out_dir.join(dataset_summary_filename(&request.base_name, "parquet"));
-                write_parquet(dataset_df.clone(), &path, &provenance)
-                    .map_err(|e| format!("dataset_summary parquet export failed: {e}"))?;
-                written.push(path.to_string_lossy().into_owned());
-            }
-            "xlsx" => {
-                let path = out_dir.join(dataset_summary_filename(&request.base_name, "xlsx"));
-                write_xlsx(dataset_df.clone(), &path, &provenance)
-                    .map_err(|e| format!("dataset_summary xlsx export failed: {e}"))?;
-                written.push(path.to_string_lossy().into_owned());
-            }
-            _ => {}
-        }
-
-        // GFB3 paired-census (multi only)
-        if let Some(df) = gfb3_df.as_ref() {
+        // GFI paired-census (multi only) — same formats as the main tree table.
+        if let Some(df) = gfi_df.as_ref() {
             match fmt {
                 "csv" => {
-                    let path = out_dir.join(gfb3_draft_filename(&request.base_name, "csv"));
+                    let path = out_dir.join(gfi_draft_filename(&request.base_name, "csv"));
                     write_csv(df.clone(), &path, &provenance)
-                        .map_err(|e| format!("gfb3 csv export failed: {e}"))?;
+                        .map_err(|e| format!("gfi csv export failed: {e}"))?;
                     written.push(path.to_string_lossy().into_owned());
                 }
                 "parquet" => {
-                    let path = out_dir.join(gfb3_draft_filename(&request.base_name, "parquet"));
+                    let path = out_dir.join(gfi_draft_filename(&request.base_name, "parquet"));
                     write_parquet(df.clone(), &path, &provenance)
-                        .map_err(|e| format!("gfb3 parquet export failed: {e}"))?;
+                        .map_err(|e| format!("gfi parquet export failed: {e}"))?;
                     written.push(path.to_string_lossy().into_owned());
                 }
                 "xlsx" => {
-                    let path = out_dir.join(gfb3_draft_filename(&request.base_name, "xlsx"));
+                    let path = out_dir.join(gfi_draft_filename(&request.base_name, "xlsx"));
                     write_xlsx(df.clone(), &path, &provenance)
-                        .map_err(|e| format!("gfb3 xlsx export failed: {e}"))?;
+                        .map_err(|e| format!("gfi xlsx export failed: {e}"))?;
                     written.push(path.to_string_lossy().into_owned());
                 }
                 _ => {}
             }
         }
+    }
+
+    // Plot / dataset summaries are always XLSX, independent of tree-table formats.
+    {
+        let path = out_dir.join(plots_summary_filename(&request.base_name, "xlsx"));
+        write_xlsx(plots_df, &path, &provenance)
+            .map_err(|e| format!("plots_summary xlsx export failed: {e}"))?;
+        written.push(path.to_string_lossy().into_owned());
+    }
+    {
+        let path = out_dir.join(dataset_summary_filename(&request.base_name, "xlsx"));
+        write_xlsx(dataset_df, &path, &provenance)
+            .map_err(|e| format!("dataset_summary xlsx export failed: {e}"))?;
+        written.push(path.to_string_lossy().into_owned());
     }
 
     // Curation log skeleton
@@ -728,19 +763,19 @@ pub async fn export(
     } else {
         request.curator.trim()
     };
-    let mut log = CurationLog::new(curator);
-    if let Some(mapping) = &session.mapping {
-        log.prefill_from_metadata(&mapping.metadata, &mapping.gfb3_dsn);
-    }
-    if let Some(report) = &session.validation_report {
-        log.append_escalated_findings(&report.findings);
-    }
-    let log_path = out_dir.join(format!("{}_curation_log.txt", request.base_name));
     let loc = if request.locale.trim().is_empty() {
         "en"
     } else {
         request.locale.trim()
     };
+    let mut log = CurationLog::new(curator);
+    if let Some(mapping) = &session.mapping {
+        log.prefill_from_metadata(&mapping.metadata, &mapping.gfi_dsn);
+    }
+    if let Some(report) = &session.validation_report {
+        log.append_validation_findings(&report.findings, loc);
+    }
+    let log_path = out_dir.join(format!("{}_curation_log.txt", request.base_name));
     std::fs::write(&log_path, log.render_with_locale(loc)).map_err(|e| e.to_string())?;
     written.push(log_path.to_string_lossy().into_owned());
 
@@ -759,7 +794,7 @@ pub struct WidePair {
 
 #[derive(Debug, Deserialize)]
 pub struct ApplyWideMappingRequest {
-    pub gfb3_dsn: String,
+    pub gfi_dsn: String,
     /// Field expressions for identity columns (PlotID, TreeID, Species, Status, Lat, Lon, PA).
     /// Supports single-column rename, literal, and concat (same as apply_fields_mapping).
     pub identity_exprs: Vec<FieldExprInput>,
@@ -786,7 +821,7 @@ pub async fn apply_wide_mapping(
         .map(field_expr_from_input)
         .collect();
 
-    let lf = apply_field_exprs(lf, &exprs, &request.gfb3_dsn)
+    let lf = apply_field_exprs(lf, &exprs, &request.gfi_dsn)
         .map_err(|e| e.to_string())?;
     let renamed_df = lf.collect().map_err(|e| e.to_string())?;
 
@@ -826,7 +861,7 @@ pub async fn apply_wide_mapping(
     let lf = long_df.lazy();
     let lf = apply_status_remap(lf, &remap_pairs);
     let lf = if matches!(dbh_unit, Some(DbhUnit::Mm)) { scale_dbh_mm_to_cm(lf) } else { lf };
-    let lf = prepare_mapped_frame(lf, census_type);
+    let lf = prepare_mapped_frame(lf, census_type).map_err(|e| e.to_string())?;
 
     let mapped_df = lf.collect().map_err(|e| e.to_string())?;
     let mapped_columns: Vec<String> =
@@ -835,7 +870,7 @@ pub async fn apply_wide_mapping(
 
     let metadata = metadata_from_input(request.metadata, dbh_unit, census_type);
     let mapping = ContributorMapping {
-        gfb3_dsn: request.gfb3_dsn.clone(),
+        gfi_dsn: request.gfi_dsn.clone(),
         column_mappings: vec![],
         status_remaps,
         needs_pivot: false,
@@ -868,21 +903,38 @@ pub struct FieldExprInput {
     pub prefix:      Option<String>,
     // lookup fields
     pub lookup_path: Option<String>,
+    /// Workbook sheet when the lookup lives in xlsx/xls/ods. Empty for CSV.
+    #[serde(default)]
+    pub lookup_sheet: Option<String>,
     pub main_key:    Option<String>,
     pub lookup_key:  Option<String>,
     pub value_col:   Option<String>,
+    /// "year" extracts a 4-digit measurement year. Anything else is Float64.
+    #[serde(default)]
+    pub value_cast:  Option<String>,
 }
 
 /// Load a file and return its column names only. Does NOT modify session state.
+/// `sheet` selects a workbook sheet; omit it to read the first sheet.
 #[command]
-pub async fn preview_file(path: String) -> Result<Vec<String>, String> {
-    let df = read_file(std::path::Path::new(&path)).map_err(|e| e.to_string())?;
+pub async fn preview_file(path: String, sheet: Option<String>) -> Result<Vec<String>, String> {
+    let requested = sheet
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let df = read_table(std::path::Path::new(&path), requested).map_err(|e| e.to_string())?;
     Ok(df.get_column_names().iter().map(|s| s.to_string()).collect())
+}
+
+/// Sheet names in a workbook. Empty for CSV, TXT, and Parquet.
+#[command]
+pub async fn list_workbook_sheets(path: String) -> Result<Vec<String>, String> {
+    list_sheets(std::path::Path::new(&path)).map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Deserialize)]
 pub struct ApplyFieldsRequest {
-    pub gfb3_dsn:     String,
+    pub gfi_dsn:     String,
     pub fields:       Vec<FieldExprInput>,
     pub dbh_unit:     Option<String>,
     pub status_remaps: Vec<StatusRemapInput>,
@@ -905,7 +957,7 @@ pub async fn apply_fields_mapping(
         .map(field_expr_from_input)
         .collect();
 
-    let lf = apply_field_exprs(lf, &exprs, &request.gfb3_dsn)
+    let lf = apply_field_exprs(lf, &exprs, &request.gfi_dsn)
         .map_err(|e| e.to_string())?;
 
     let status_remaps = status_remaps_from_input(&request.status_remaps);
@@ -922,7 +974,7 @@ pub async fn apply_fields_mapping(
     let (lf, dbh_unit_enum) = dbh_unit;
 
     let census_type = parse_census_type(&request.metadata);
-    let lf = prepare_mapped_frame(lf, census_type);
+    let lf = prepare_mapped_frame(lf, census_type).map_err(|e| e.to_string())?;
 
     let mapped_df = lf.collect().map_err(|e| e.to_string())?;
     let mapped_columns: Vec<String> = mapped_df.get_column_names().iter().map(|s| s.to_string()).collect();
@@ -930,7 +982,7 @@ pub async fn apply_fields_mapping(
 
     let metadata = metadata_from_input(request.metadata, dbh_unit_enum, census_type);
     let mapping = ContributorMapping {
-        gfb3_dsn:        request.gfb3_dsn,
+        gfi_dsn:        request.gfi_dsn,
         column_mappings: vec![],
         status_remaps,
         needs_pivot:     false,
@@ -988,6 +1040,7 @@ pub async fn derive_status(
         .map(|m| m.metadata.census_type)
         .unwrap_or(CensusType::Multi);
     let final_df = prepare_mapped_frame(derived_df.lazy(), census_type)
+        .map_err(|e| e.to_string())?
         .collect()
         .map_err(|e| e.to_string())?;
 
@@ -999,11 +1052,11 @@ pub async fn derive_status(
 }
 
 // ---------------------------------------------------------------------------
-// Diagnose: treat the raw loaded file directly as GFB3 (skips mapping wizard)
+// Diagnose: treat the raw loaded file directly as GFI (skips mapping wizard)
 // ---------------------------------------------------------------------------
 
 #[command]
-pub async fn use_raw_as_gfb3(
+pub async fn use_raw_as_gfi(
     state: tauri::State<'_, AppState>,
 ) -> Result<ApplyMappingResult, String> {
     let mut guard = state.session.lock().unwrap();
@@ -1065,9 +1118,10 @@ fn status_remaps_from_input(items: &[StatusRemapInput]) -> Vec<StatusRemap> {
         .collect()
 }
 
-/// Left-join lookup files onto `lf` for any `kind == "lookup"` entries.
-/// Each lookup entry loads a separate file and joins on `main_key` = `lookup_key`,
-/// adding a Float64 column named `target_col` from `value_col` in the lookup.
+/// Left-join lookup tables onto `lf` for any `kind == "lookup"` entries.
+/// Each entry loads a file (and optional workbook sheet) and joins on
+/// `main_key` = `lookup_key`. `value_cast == "year"` extracts a measurement year;
+/// other lookups are read as Float64 (coordinates, plot area).
 fn apply_lookup_joins(
     mut lf: polars::prelude::LazyFrame,
     fields: &[FieldExprInput],
@@ -1077,36 +1131,44 @@ fn apply_lookup_joins(
         let main_key = f.main_key.as_deref().ok_or("lookup requires main_key")?;
         let lk_key   = f.lookup_key.as_deref().ok_or("lookup requires lookup_key")?;
         let val_col  = f.value_col.as_deref().ok_or("lookup requires value_col")?;
+        let sheet = f
+            .lookup_sheet
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
-        let lookup_df = read_file(std::path::Path::new(path))
-            .map_err(|e| format!("lookup file '{path}': {e}"))?;
+        let lookup_df = read_table(std::path::Path::new(path), sheet)
+            .map_err(|e| format!("lookup '{path}': {e}"))?;
 
-        // Select only the join key and value column; rename key to avoid collision.
-        let lookup_lf = lookup_df.lazy().select([
-            pcol(lk_key).alias("__lk_key__"),
-            pcol(val_col).cast(DataType::Float64).alias(f.target_col.as_str()),
-        ]);
+        let cast = match f.value_cast.as_deref() {
+            Some("year") => LookupValueCast::Year,
+            _ => LookupValueCast::Float,
+        };
 
-        lf = lf.join(
-            lookup_lf,
-            [pcol(main_key)],
-            [pcol("__lk_key__")],
-            JoinArgs::new(JoinType::Left),
-        );
+        lf = join_lookup(
+            lf,
+            lookup_df,
+            main_key,
+            lk_key,
+            val_col,
+            f.target_col.as_str(),
+            cast,
+        )
+        .map_err(|e| e.to_string())?;
     }
     Ok(lf)
 }
 
-fn parse_gfb3_field(s: &str) -> Option<Gfb3Field> {
+fn parse_gfi_field(s: &str) -> Option<GfiField> {
     match s {
-        "PlotId"  => Some(Gfb3Field::PlotId),
-        "TreeId"  => Some(Gfb3Field::TreeId),
-        "Yr"      => Some(Gfb3Field::Yr),
-        "PrevYr"  => Some(Gfb3Field::PrevYr),
-        "Status"  => Some(Gfb3Field::Status),
-        "Dbh"     => Some(Gfb3Field::Dbh),
-        "Species" => Some(Gfb3Field::Species),
-        "Dsn"     => Some(Gfb3Field::Dsn),
+        "PlotId"  => Some(GfiField::PlotId),
+        "TreeId"  => Some(GfiField::TreeId),
+        "Yr"      => Some(GfiField::Yr),
+        "PrevYr"  => Some(GfiField::PrevYr),
+        "Status"  => Some(GfiField::Status),
+        "Dbh"     => Some(GfiField::Dbh),
+        "Species" => Some(GfiField::Species),
+        "Dsn"     => Some(GfiField::Dsn),
         _         => None,
     }
 }
@@ -1149,8 +1211,8 @@ pub async fn resolve_species_tnrs(
         if matches!(val, AnyValue::Null) {
             continue;
         }
-        let s = val.str_value().into_owned();
-        if s.trim().is_empty() || s == "null" {
+        let s = clean_species_label(&val.str_value());
+        if s.is_empty() || s == "null" {
             continue;
         }
         *counts.entry(s).or_insert(0) += 1;
@@ -1165,30 +1227,49 @@ pub async fn resolve_species_tnrs(
     }
 
     let entries = build_species_entries(&counts);
-    // Near-duplicate-only preview if TNRS is unreachable
-    let body = build_tnrs_request(&entries);
-    let body_json = serde_json::to_string(&body).map_err(|e| e.to_string())?;
+    let mut results: Vec<TnrsResultRow> = Vec::with_capacity(entries.len());
+    let mut errors: Vec<String> = Vec::new();
 
-    let resp = ureq::post(tnrs_url())
-        .set("Content-Type", "application/json")
-        .set("Accept", "application/json")
-        .set("charset", "UTF-8")
-        .send_string(&body_json);
-
-    match resp {
-        Ok(r) => {
-            let raw: serde_json::Value = r.into_json().map_err(|e| format!("TNRS JSON: {e}"))?;
-            let results = parse_tnrs_response(&raw, &entries)?;
-            Ok(SpeciesResolveResponse {
-                results,
-                skipped: false,
-                message: None,
-            })
+    for chunk in entries.chunks(TNRS_BATCH_LIMIT) {
+        match post_tnrs_batch(chunk) {
+            Ok(raw) => match parse_tnrs_response(&raw, chunk) {
+                Ok(rows) => results.extend(rows),
+                Err(e) => {
+                    errors.push(e);
+                    results.extend(offline_tnrs_rows(chunk));
+                }
+            },
+            Err(e) => {
+                errors.push(e);
+                results.extend(offline_tnrs_rows(chunk));
+            }
         }
-        Err(e) => {
-            // Offline fallback: still return near-duplicate highlights
-            let results: Vec<TnrsResultRow> = entries
-                .iter()
+    }
+
+    let message = if errors.is_empty() {
+        None
+    } else if results.iter().any(|r| !r.matches.is_empty()) {
+        Some(format!(
+            "{}. Near-duplicate highlights are still shown for names TNRS did not return.",
+            errors.join(" ")
+        ))
+    } else {
+        Some(format!(
+            "{}. Near-duplicate highlights are still shown — pick names manually or retry.",
+            errors.join(" ")
+        ))
+    };
+
+    Ok(SpeciesResolveResponse {
+        results,
+        skipped: false,
+        message,
+    })
+}
+
+fn offline_tnrs_rows(entries: &[gfi_core::tnrs::SpeciesEntry]) -> Vec<TnrsResultRow> {
+    entries
+        .iter()
                 .map(|e| TnrsResultRow {
                     original: e.original.clone(),
                     matches: vec![],
@@ -1196,14 +1277,36 @@ pub async fn resolve_species_tnrs(
                     ambiguous: !e.near_duplicates.is_empty(),
                     near_duplicates: e.near_duplicates.clone(),
                 })
-                .collect();
-            Ok(SpeciesResolveResponse {
-                results,
-                skipped: false,
-                message: Some(format!(
-                    "TNRS unreachable ({e}). Near-duplicate highlights are still shown — pick names manually or retry."
-                )),
-            })
+        .collect()
+}
+
+/// POST one TNRS batch. Content-Type must be exactly `application/json` (the PHP
+/// gate uses a case-insensitive equality check and rejects `; charset=…`).
+fn post_tnrs_batch(entries: &[gfi_core::tnrs::SpeciesEntry]) -> Result<serde_json::Value, String> {
+    let body = build_tnrs_request(entries);
+    let body_json = serde_json::to_string(&body).map_err(|e| e.to_string())?;
+    let resp = ureq::post(tnrs_url())
+        .set("Content-Type", "application/json")
+        .set("Accept", "application/json")
+        .set("charset", "UTF-8")
+        .timeout(std::time::Duration::from_secs(180))
+        .send_string(&body_json);
+    match resp {
+        Ok(r) => r
+            .into_json()
+            .map_err(|e| format!("TNRS returned non-JSON: {e}")),
+        Err(ureq::Error::Status(code, r)) => {
+            let body = r.into_string().unwrap_or_default();
+            let detail = body.trim();
+            if detail.is_empty() {
+                Err(format!("TNRS HTTP {code} from {}", tnrs_url()))
+            } else {
+                let snippet: String = detail.chars().take(400).collect();
+                Err(format!("TNRS HTTP {code}: {snippet}"))
+            }
+        }
+        Err(ureq::Error::Transport(t)) => {
+            Err(format!("TNRS unreachable ({}: {t})", tnrs_url()))
         }
     }
 }
@@ -1501,15 +1604,205 @@ pub async fn save_text_file(path: String, contents: String) -> Result<(), String
     std::fs::write(&path, contents.as_bytes()).map_err(|e| e.to_string())
 }
 
+#[derive(Debug, Deserialize)]
+pub struct InterpretLocationsRequest {
+    pub x_col: String,
+    pub y_col: String,
+    /// CRS the columns claim to be in (`EPSG:32616`, `EPSG:4326`, …).
+    pub declared_crs: String,
+    /// Dataset ISO3 code from the setup step.
+    pub country: String,
+    /// Optional GeoJSON or Shapefile. Empty uses the cached geoBoundaries outline.
+    #[serde(default)]
+    pub boundary_path: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LocationMapPoint {
+    pub id: String,
+    pub lon: f64,
+    pub lat: f64,
+    pub flag: String,
+    pub plot_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct InterpretLocationsResult {
+    pub columns: Vec<String>,
+    pub counts: std::collections::BTreeMap<String, usize>,
+    pub n_converted: usize,
+    pub n_outside: usize,
+    pub warning: String,
+    pub boundary_geojson: String,
+    pub points: Vec<LocationMapPoint>,
+    pub truncated: bool,
+}
+
+/// Re-read X/Y against the country, write WGS 84 back into the columns, and
+/// keep the original numbers in `{column}_raw` the first time.
+#[tauri::command]
+pub async fn interpret_locations(
+    state: tauri::State<'_, AppState>,
+    request: InterpretLocationsRequest,
+) -> Result<InterpretLocationsResult, String> {
+    let x_col = request.x_col.trim().to_string();
+    let y_col = request.y_col.trim().to_string();
+    if x_col.is_empty() || y_col.is_empty() {
+        return Err("Select the X and Y columns first.".into());
+    }
+    if x_col == y_col {
+        return Err("X and Y must be different columns.".into());
+    }
+    let country_iso = request.country.trim().to_string();
+    let declared = request.declared_crs.trim().to_string();
+    let boundary = request
+        .boundary_path
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty());
+
+    let (records, n) = {
+        let guard = state.session.lock().unwrap();
+        let session = guard.as_ref().ok_or("No file loaded. Load a dataset first.")?;
+        let df = &session.raw_df;
+        let n = df.height();
+        let xs = df
+            .column(&x_col)
+            .map_err(|_| format!("Column “{x_col}” was not found."))?;
+        let ys = df
+            .column(&y_col)
+            .map_err(|_| format!("Column “{y_col}” was not found."))?;
+        let plots = df.column("PlotID").ok();
+        let mut records = Vec::with_capacity(n);
+        for i in 0..n {
+            let plot = plots
+                .as_ref()
+                .and_then(|s| s.get(i).ok())
+                .and_then(|v| anyvalue_to_label(&v));
+            records.push(gfi_core::locations::LocationInput {
+                id: i.to_string(),
+                x: anyvalue_to_f64(&xs.get(i).map_err(|e| e.to_string())?),
+                y: anyvalue_to_f64(&ys.get(i).map_err(|e| e.to_string())?),
+                group_id: plot,
+            });
+        }
+        (records, n)
+    };
+    let plot_ids: Vec<Option<String>> = records.iter().map(|r| r.group_id.clone()).collect();
+
+    let (report, boundary_geojson) = call_with_stack("gfi-locations", move || {
+        let cache = gfi_core::locations::default_boundary_cache_dir();
+        let path = boundary.as_deref().map(std::path::Path::new);
+        let outline = gfi_core::locations::load_country_boundary(&country_iso, path, &cache)?;
+        let settings = gfi_core::locations::LocationSettings {
+            declared_crs: declared,
+            target_crs: "EPSG:4326".into(),
+            enable_repairs: false,
+            ..gfi_core::locations::LocationSettings::default()
+        };
+        let report = gfi_core::locations::interpret(&records, &outline, &settings)?;
+        let boundary_geojson = gfi_core::locations::boundary_geojson(&outline);
+        Ok((report, boundary_geojson))
+    })?;
+
+    if report.rows.len() != n {
+        return Err("Coordinate check returned a different number of rows.".into());
+    }
+
+    let mut guard = state.session.lock().unwrap();
+    let session = guard.as_mut().ok_or("No file loaded. Load a dataset first.")?;
+    let df = &mut session.raw_df;
+    backup_coord_column(df, &x_col)?;
+    backup_coord_column(df, &y_col)?;
+    let xs: Vec<Option<f64>> = report.rows.iter().map(|r| r.x).collect();
+    let ys: Vec<Option<f64>> = report.rows.iter().map(|r| r.y).collect();
+    df.with_column(Column::from(Series::new(x_col.into(), xs)))
+        .map_err(|e| e.to_string())?;
+    df.with_column(Column::from(Series::new(y_col.into(), ys)))
+        .map_err(|e| e.to_string())?;
+    let columns = df
+        .get_column_names()
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+
+    const MAP_CAP: usize = 20_000;
+    let mut flagged = Vec::new();
+    let mut ok_pts = Vec::new();
+    for (row, plot_id) in report.rows.iter().zip(plot_ids.iter()) {
+        let (Some(lon), Some(lat)) = (row.lon, row.lat) else {
+            continue;
+        };
+        let pt = LocationMapPoint {
+            id: row.id.clone(),
+            lon,
+            lat,
+            flag: row.flag.clone(),
+            plot_id: plot_id.clone(),
+        };
+        if row.flag == "ok" {
+            ok_pts.push(pt);
+        } else {
+            flagged.push(pt);
+        }
+    }
+    let total_mappable = flagged.len() + ok_pts.len();
+    let mut points = Vec::new();
+    if flagged.len() >= MAP_CAP {
+        let step = (flagged.len() / MAP_CAP).max(1);
+        points.extend(flagged.into_iter().step_by(step).take(MAP_CAP));
+    } else {
+        let room = MAP_CAP - flagged.len();
+        points.append(&mut flagged);
+        if ok_pts.len() > room {
+            let step = (ok_pts.len() / room.max(1)).max(1);
+            points.extend(ok_pts.into_iter().step_by(step).take(room));
+        } else {
+            points.append(&mut ok_pts);
+        }
+    }
+
+    let truncated = total_mappable > points.len();
+    Ok(InterpretLocationsResult {
+        columns,
+        counts: report.counts,
+        n_converted: report.n_converted,
+        n_outside: report.n_outside,
+        warning: report.warning,
+        boundary_geojson,
+        points,
+        truncated,
+    })
+}
+
+fn backup_coord_column(df: &mut DataFrame, name: &str) -> Result<(), String> {
+    let raw = format!("{name}_raw");
+    if df.column(&raw).is_ok() {
+        return Ok(());
+    }
+    let backup = df
+        .column(name)
+        .map_err(|_| format!("Column “{name}” was not found."))?
+        .clone()
+        .with_name(raw.into());
+    df.with_column(backup).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Format conversion utility
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 pub struct ConvertRequest {
-    pub input_path: String,
+    /// One or more input table paths.
+    #[serde(default)]
+    pub input_paths: Vec<String>,
+    /// Legacy single-path field (merged into `input_paths` when present).
+    #[serde(default)]
+    pub input_path: Option<String>,
     pub output_dir: String,
-    /// Optional base filename (without extension). Defaults to the input stem.
+    /// Optional base filename (without extension). Only applied when converting
+    /// a single input; batches always use each file's stem.
     #[serde(default)]
     pub base_name: Option<String>,
     /// Target formats: "csv" | "tsv" | "parquet" | "xlsx"
@@ -1517,32 +1810,65 @@ pub struct ConvertRequest {
 }
 
 #[tauri::command]
-pub async fn convert_file_formats(request: ConvertRequest) -> Result<gfb3_core::ConvertResult, String> {
-    use gfb3_core::{convert_to_formats, TableFormat};
+pub async fn convert_file_formats(
+    request: ConvertRequest,
+) -> Result<gfi_core::BatchConvertResult, String> {
+    use gfi_core::{convert_batch, convert_to_formats, BatchConvertResult, TableFormat};
+    use std::path::Path;
 
-    let input = std::path::Path::new(&request.input_path);
-    if !input.is_file() {
-        return Err(format!("input file not found: {}", request.input_path));
+    let mut paths = request.input_paths;
+    if let Some(one) = request.input_path {
+        let trimmed = one.trim();
+        if !trimmed.is_empty() && !paths.iter().any(|p| p == trimmed) {
+            paths.push(trimmed.to_string());
+        }
     }
-    let out_dir = std::path::Path::new(&request.output_dir);
-    let base = request
-        .base_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| {
-            input
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("converted")
-                .to_string()
-        });
+    if paths.is_empty() {
+        return Err("no input files selected".into());
+    }
 
     let mut formats = Vec::new();
     for f in &request.formats {
         formats.push(TableFormat::parse(f).map_err(|e| e.to_string())?);
     }
+    if formats.is_empty() {
+        return Err("no output formats selected".into());
+    }
 
-    convert_to_formats(input, out_dir, &base, &formats).map_err(|e| e.to_string())
+    let out_dir = Path::new(&request.output_dir);
+    let path_refs: Vec<&Path> = paths.iter().map(Path::new).collect();
+
+    // Single-file path allows an optional custom base name.
+    if path_refs.len() == 1 {
+        let input = path_refs[0];
+        if !input.is_file() {
+            return Err(format!("input file not found: {}", input.display()));
+        }
+        let base = request
+            .base_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| {
+                input
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("converted")
+                    .to_string()
+            });
+        let one = convert_to_formats(input, out_dir, &base, &formats).map_err(|e| e.to_string())?;
+        return Ok(BatchConvertResult {
+            results: vec![one],
+            errors: vec![],
+        });
+    }
+
+    for p in &path_refs {
+        if !p.is_file() {
+            return Err(format!("input file not found: {}", p.display()));
+        }
+    }
+
+    convert_batch(&path_refs, out_dir, &formats).map_err(|e| e.to_string())
 }

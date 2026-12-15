@@ -1,19 +1,19 @@
-//! GFB3 → GFB2 export transform.
+//! Single-inventory export.
 //!
-//! GFB2 is the GFB3 observation table without Status and Prev* lag columns
-//! (and without leftover source columns).
+//! The single-inventory table is the paired table without Status and Prev* lag columns.
 
 use polars::prelude::*;
 
-use crate::schema::{gfb2_export_columns, select_export_columns, with_plot_yr, STATUS_ALIVE};
+use crate::schema::{
+    gfi_single_export_columns, gfi_single_hidden_columns, select_export_columns, with_plot_yr, STATUS_ALIVE,
+};
 
-/// Convert a cleaned GFB3 frame to GFB2.
+/// Convert a cleaned paired frame to the single-inventory table.
 ///
 /// - Optionally keeps only Status == "0" (alive) rows
-/// - Projects to the canonical GFB2 schema only (no Status, no Prev*, no
-///   leftover source columns)
+/// - Drops Status / Prev* pairing columns
 /// - Deduplicates on (PlotID, TreeID, YR)
-pub fn gfb3_to_gfb2(lf: LazyFrame, keep_alive_only: bool) -> PolarsResult<DataFrame> {
+pub fn gfi_to_single(lf: LazyFrame, keep_alive_only: bool) -> PolarsResult<DataFrame> {
     let lf = if keep_alive_only {
         lf.filter(col("Status").cast(DataType::String).eq(lit(STATUS_ALIVE)))
     } else {
@@ -22,7 +22,7 @@ pub fn gfb3_to_gfb2(lf: LazyFrame, keep_alive_only: bool) -> PolarsResult<DataFr
 
     let df = lf.collect()?;
     let df = with_plot_yr(df)?;
-    let df = select_export_columns(df, gfb2_export_columns())?;
+    let df = select_export_columns(df, gfi_single_export_columns(), gfi_single_hidden_columns())?;
 
     df.unique_stable(
         Some(&["PlotID".into(), "TreeID".into(), "YR".into()]),
@@ -35,7 +35,7 @@ pub fn gfb3_to_gfb2(lf: LazyFrame, keep_alive_only: bool) -> PolarsResult<DataFr
 mod tests {
     use super::*;
 
-    fn sample_gfb3() -> DataFrame {
+    fn sample_gfi() -> DataFrame {
         DataFrame::new(vec![
             Column::from(Series::new("PlotID".into(), &["P1", "P1", "P1"])),
             Column::from(Series::new("TreeID".into(), &["T1", "T1", "T2"])),
@@ -67,8 +67,8 @@ mod tests {
     }
 
     #[test]
-    fn gfb2_keeps_alive_only_and_drops_lags() {
-        let out = gfb3_to_gfb2(sample_gfb3().lazy(), true).unwrap();
+    fn gfi_single_keeps_alive_only_and_drops_lags() {
+        let out = gfi_to_single(sample_gfi().lazy(), true).unwrap();
         assert_eq!(out.height(), 2);
         let names: Vec<_> = out
             .get_column_names()
@@ -81,23 +81,23 @@ mod tests {
             names,
             vec![
                 "PlotID",
-                "TreeID",
-                "YR",
-                "PlotYR",
-                "DBH",
-                "Species",
                 "Latitude",
                 "Longitude",
                 "PA",
+                "TreeID",
+                "Species",
+                "DBH",
+                "YR",
+                "PlotYR",
             ]
         );
     }
 
     #[test]
-    fn gfb2_includes_expan_when_present() {
+    fn gfi_single_includes_expan_when_present() {
         use crate::schema::{with_expan, ExpanSpec};
-        let df = with_expan(sample_gfb3(), ExpanSpec::FixedArea).unwrap();
-        let out = gfb3_to_gfb2(df.lazy(), true).unwrap();
+        let df = with_expan(sample_gfi(), ExpanSpec::FixedArea).unwrap();
+        let out = gfi_to_single(df.lazy(), true).unwrap();
         let names: Vec<_> = out
             .get_column_names()
             .iter()
@@ -109,19 +109,22 @@ mod tests {
     }
 
     #[test]
-    fn gfb2_strips_source_columns() {
-        let mut df = sample_gfb3();
+    fn gfi_single_keeps_extras_but_strips_pairing_columns() {
+        let mut df = sample_gfi();
         df.with_column(Series::new("raw_plot_code".into(), &["a", "a", "b"]))
             .unwrap();
         df.with_column(Series::new("notes".into(), &["x", "y", "z"]))
             .unwrap();
-        let out = gfb3_to_gfb2(df.lazy(), true).unwrap();
+        let out = gfi_to_single(df.lazy(), true).unwrap();
         let names: Vec<_> = out
             .get_column_names()
             .iter()
             .map(|s| s.to_string())
             .collect();
-        assert!(!names.iter().any(|n| n == "raw_plot_code"));
+        assert!(!names.iter().any(|n| n == "Status"));
+        assert!(!names.iter().any(|n| n == "PrevYR"));
+        assert!(names.iter().any(|n| n == "raw_plot_code"));
+        assert!(names.iter().any(|n| n == "Note"));
         assert!(!names.iter().any(|n| n == "notes"));
     }
 }

@@ -1,8 +1,8 @@
 use std::sync::Mutex;
 
-use gfb3_core::diagnostic::DiagnosticReport;
-use gfb3_core::mapping::ContributorMapping;
-use gfb3_core::validation::ValidationReport;
+use gfi_core::diagnostic::DiagnosticReport;
+use gfi_core::mapping::ContributorMapping;
+use gfi_core::validation::ValidationReport;
 use polars::prelude::DataFrame;
 
 /// In-memory state for the current wizard session.
@@ -15,7 +15,7 @@ pub struct SessionState {
     pub mapping: Option<ContributorMapping>,
     /// Set after the validation step is run.
     pub validation_report: Option<ValidationReport>,
-    /// Facai-style diagnostic report (GFB2 / GFB3).
+    /// Facai-style diagnostic report (GFI / GFI).
     pub diagnostic_report: Option<DiagnosticReport>,
 }
 

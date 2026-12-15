@@ -28,11 +28,15 @@ pub enum ValidationRule {
     /// No persistent TreeID linkage across censuses — paired-census structure
     /// cannot be verified; escalate to curator.
     NoPersistentTreeId,
+    /// Alive (Status == "0") with null DBH — recoded to dead or missing at export.
+    AliveMissingDbh,
+    /// PA values look like square metres, not hectares.
+    PlotAreaLooksLikeM2,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Severity {
-    /// Row(s) will be silently dropped during export per GFB3 rules.
+    /// Row(s) will be silently dropped during export per GFI rules.
     AutoDrop,
     /// Contributor should review; default recoding will be applied (e.g. → "9").
     AutoRecode,
@@ -47,6 +51,8 @@ pub enum RecommendedAction {
     DropRows,
     RecodeToMissing,
     NullifyDbh,
+    RecodeToDead,
+    ConvertPaToHectares,
     ContributorMapping,
     EscalateToCurationLog,
     ReviewAndConfirm,
@@ -99,9 +105,9 @@ pub struct ValidateOptions {
     pub census_type: CensusType,
 }
 
-/// Run all GFB3 validation checks against a mapped, pre-pivot LazyFrame.
+/// Run all GFI validation checks against a mapped, pre-pivot LazyFrame.
 ///
-/// The LazyFrame must already have canonical GFB3 column names (PlotID, TreeID,
+/// The LazyFrame must already have canonical GFI column names (PlotID, TreeID,
 /// YR, Status, DBH, in_dsn). Multi-census data must also have PrevYR.
 /// Status must be a String column.
 pub fn validate(lf: LazyFrame, options: ValidateOptions) -> Result<ValidationReport, ValidationError> {
@@ -114,9 +120,12 @@ pub fn validate(lf: LazyFrame, options: ValidateOptions) -> Result<ValidationRep
     findings.extend(check_unknown_status(&df)?);
     findings.extend(check_dead_tree_dbh(&df)?);
     findings.extend(check_recruit_missing_dbh(&df)?);
+    findings.extend(check_alive_missing_dbh(&df)?);
+    findings.extend(check_plot_area_units(&df)?);
     if options.census_type != CensusType::Single {
         findings.extend(check_orphan_dead_first_census(&df)?);
         findings.extend(check_recruit_at_min_year(lf.clone())?);
+        findings.extend(check_no_persistent_tree_id(&df)?);
     }
 
     Ok(ValidationReport { findings })
@@ -200,7 +209,7 @@ fn check_unknown_status(df: &DataFrame) -> Result<Vec<ValidationFinding>, Valida
         rule: ValidationRule::UnknownStatus,
         severity: Severity::AutoRecode,
         message: format!(
-            "{} rows have status values not in the GFB3 vocabulary \
+            "{} rows have status values not in the GFI vocabulary \
              (found: {}). These will be recoded to \"9\" (missing) unless \
              you provide an explicit mapping in the status-vocabulary step.",
             unknown.height(),
@@ -233,7 +242,7 @@ fn check_dead_tree_dbh(df: &DataFrame) -> Result<Vec<ValidationFinding>, Validat
         severity: Severity::AutoRecode,
         message: format!(
             "{} dead trees (Status=\"1\") have a non-null DBH value. \
-             Per GFB3 convention dead trees must have DBH = null. \
+             Per GFI convention dead trees must have DBH = null. \
              These DBH values will be set to null during export.",
             bad.height()
         ),
@@ -263,7 +272,7 @@ fn check_recruit_missing_dbh(df: &DataFrame) -> Result<Vec<ValidationFinding>, V
         severity: Severity::AutoDrop,
         message: format!(
             "{} recruit rows (Status=\"2\") have no DBH measurement. \
-             These rows will be dropped at export per GFB3 rules.",
+             These rows will be dropped at export per GFI rules.",
             bad.height()
         ),
         row_count: bad.height(),
@@ -341,6 +350,103 @@ fn check_recruit_at_min_year(lf: LazyFrame) -> Result<Vec<ValidationFinding>, Va
     }])
 }
 
+fn check_no_persistent_tree_id(df: &DataFrame) -> Result<Vec<ValidationFinding>, ValidationError> {
+    if crate::transform::tree_ids_need_relink(df).unwrap_or(false) {
+        return Ok(vec![ValidationFinding {
+            rule: ValidationRule::NoPersistentTreeId,
+            severity: Severity::AutoRecode,
+            message: format!(
+                "TreeID does not persist across censuses for most stems ({} rows). \
+                 Stem identity was rebuilt from PrevYR/PrevDBH pairing when those \
+                 columns were populated. Review TreeID in the export.",
+                df.height()
+            ),
+            row_count: df.height(),
+            action: RecommendedAction::ReviewAndConfirm,
+        }]);
+    }
+    Ok(vec![])
+}
+
+fn check_alive_missing_dbh(df: &DataFrame) -> Result<Vec<ValidationFinding>, ValidationError> {
+    let names = df.get_column_names();
+    if !names.iter().any(|n| n.as_str() == "Status") || !names.iter().any(|n| n.as_str() == "DBH")
+    {
+        return Ok(vec![]);
+    }
+    let bad = df
+        .clone()
+        .lazy()
+        .filter(
+            col("Status")
+                .eq(lit(STATUS_ALIVE))
+                .and(col("DBH").is_null()),
+        )
+        .collect()?;
+    if bad.height() == 0 {
+        return Ok(vec![]);
+    }
+    Ok(vec![ValidationFinding {
+        rule: ValidationRule::AliveMissingDbh,
+        severity: Severity::AutoRecode,
+        message: format!(
+            "{} rows are marked alive (Status=\"0\") with no DBH. \
+             At export these are recoded to dead (\"1\") when the tree does not \
+             reappear with a measurement, otherwise missing (\"9\").",
+            bad.height()
+        ),
+        row_count: bad.height(),
+        action: RecommendedAction::RecodeToDead,
+    }])
+}
+
+fn check_plot_area_units(df: &DataFrame) -> Result<Vec<ValidationFinding>, ValidationError> {
+    if !crate::schema::pa_looks_like_square_meters(df) {
+        return Ok(vec![]);
+    }
+    Ok(vec![ValidationFinding {
+        rule: ValidationRule::PlotAreaLooksLikeM2,
+        severity: Severity::AutoRecode,
+        message: "Plot area (PA) values are ≥ 100, which is implausible in hectares \
+                  for a tree census. They will be treated as square metres and \
+                  converted to hectares (÷ 10 000) so EXPAN = 1/PA is correct. \
+                  Override the PA unit if the plots really are that large."
+            .into(),
+        row_count: df.height(),
+        action: RecommendedAction::ConvertPaToHectares,
+    }])
+}
+
+/// Recode Status "0" + null DBH to "1" (dead) when the tree has no later
+/// measurement, or "9" (missing) when it reappears.
+pub fn recode_alive_null_dbh(lf: LazyFrame) -> LazyFrame {
+    let lf = lf.with_columns([col("YR")
+        .cast(DataType::Int64)
+        .filter(col("DBH").is_not_null())
+        .max()
+        .over([col("PlotID"), col("TreeID")])
+        .alias("_last_valid_yr")]);
+    lf.with_columns([when(
+        col("Status")
+            .eq(lit(STATUS_ALIVE))
+            .and(col("DBH").is_null()),
+    )
+    .then(
+        when(
+            col("_last_valid_yr")
+                .is_not_null()
+                .and(col("YR").cast(DataType::Int64).gt(col("_last_valid_yr"))),
+        )
+        .then(lit(STATUS_DEAD))
+        .when(col("_last_valid_yr").is_null())
+        .then(lit(STATUS_DEAD))
+        .otherwise(lit(STATUS_MISSING)),
+    )
+    .otherwise(col("Status"))
+    .alias("Status")])
+    .drop(["_last_valid_yr"])
+}
+
 // ---------------------------------------------------------------------------
 // Export-time transformations (applied unconditionally, not interactive)
 // ---------------------------------------------------------------------------
@@ -356,7 +462,7 @@ pub fn drop_anchor_rows(lf: LazyFrame) -> LazyFrame {
     )
 }
 
-/// Drop rows that are invalid per GFB3 rules (orphan dead + recruitless DBH).
+/// Drop rows that are invalid per GFI rules (orphan dead + recruitless DBH).
 /// These are the AutoDrop findings made concrete.
 pub fn drop_invalid_rows(lf: LazyFrame, census_type: CensusType) -> LazyFrame {
     let lf = if census_type == CensusType::Single {
@@ -510,7 +616,7 @@ mod tests {
             &["T1"],
             &[2015],
             &[Some(2010)],
-            &["alive"], // not a GFB3 status code
+            &["alive"], // not a GFI status code
             &[Some(12.0)],
         );
         let report = validate(df.lazy(), ValidateOptions::default()).unwrap();

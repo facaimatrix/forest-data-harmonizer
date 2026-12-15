@@ -377,7 +377,7 @@ pub fn build_dataset_summary(df: &DataFrame, meta: &DatasetMetadata, dsn: &str) 
     };
 
     DataFrame::new(vec![
-        Column::from(Series::new("gfb3_dsn".into(), vec![dsn.to_string()])),
+        Column::from(Series::new("gfi_dsn".into(), vec![dsn.to_string()])),
         Column::from(Series::new(
             "country".into(),
             vec![meta.country.clone()],
@@ -507,6 +507,7 @@ mod tests {
             coordinate_crs: None,
             census_years: vec![2010],
             census_type: CensusType::Single,
+            pa_unit: Default::default(),
         };
         let out = build_dataset_summary(&sample(), &meta, "in_per_hopper_2026_s").unwrap();
         assert_eq!(out.height(), 1);

@@ -13,12 +13,13 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri      = { version = "2", features = ["devtools"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-fs     = "2"
-gfb3-core  = { path = "../../../crates/gfb3-core" }
+gfi-core  = { path = "../../../crates/gfi-core" }
 polars     = { workspace = true }
 serde      = { workspace = true }
 serde_json = { workspace = true }
 thiserror  = { workspace = true }
 ureq       = { workspace = true }
+tokio      = { version = "1", features = ["rt-multi-thread"] }
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

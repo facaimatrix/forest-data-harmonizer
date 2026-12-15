@@ -1,8 +1,8 @@
-// GFB3 Harmonizer — lightweight i18n (no bundler required)
+// GFI Harmonizer — lightweight i18n (no bundler required)
 (function (global) {
   'use strict';
 
-  const STORAGE_KEY = 'gfb3-harmonizer-locale';
+  const STORAGE_KEY = 'gfi-harmonizer-locale';
 
   const LOCALE_META = [
     { code: 'en', label: 'English', native: 'English', dir: 'ltr' },

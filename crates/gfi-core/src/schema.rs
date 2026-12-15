@@ -2,12 +2,12 @@ use polars::prelude::*;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Every output column in the GFB3 paired-census format.
+/// Every output column in the GFI paired-census format.
 ///
 /// Status travels as a String the entire pipeline; it is coerced to Int32
 /// only in the export step.  All other types are the authoritative wire types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum Gfb3Field {
+pub enum GfiField {
     PlotId,
     TreeId,
     Yr,
@@ -20,65 +20,65 @@ pub enum Gfb3Field {
     Dsn,
 }
 
-/// Authoritative definition of a single GFB3 output column.
+/// Authoritative definition of a single GFI output column.
 pub struct FieldDef {
-    pub field: Gfb3Field,
+    pub field: GfiField,
     /// Canonical column name in the output dataframe.
     pub column_name: &'static str,
     pub dtype: DataType,
-    /// Whether the column may contain nulls in a valid GFB3 dataset.
+    /// Whether the column may contain nulls in a valid GFI dataset.
     pub nullable: bool,
 }
 
-/// Returns the full set of GFB3 output field definitions.
-pub fn gfb3_field_defs() -> Vec<FieldDef> {
+/// Returns the full set of GFI output field definitions.
+pub fn gfi_field_defs() -> Vec<FieldDef> {
     vec![
         FieldDef {
-            field: Gfb3Field::PlotId,
+            field: GfiField::PlotId,
             column_name: "PlotID",
             dtype: DataType::String,
             nullable: false,
         },
         FieldDef {
-            field: Gfb3Field::TreeId,
+            field: GfiField::TreeId,
             column_name: "TreeID",
             dtype: DataType::String,
             nullable: false,
         },
         FieldDef {
-            field: Gfb3Field::Yr,
+            field: GfiField::Yr,
             column_name: "YR",
             dtype: DataType::UInt32,
             nullable: false,
         },
         FieldDef {
-            field: Gfb3Field::PrevYr,
+            field: GfiField::PrevYr,
             column_name: "PrevYR",
             dtype: DataType::UInt32,
             // Null for first-census rows (anchors and recruits at their entry year).
             nullable: true,
         },
         FieldDef {
-            field: Gfb3Field::Status,
+            field: GfiField::Status,
             column_name: "Status",
             dtype: DataType::String,
             nullable: false,
         },
         FieldDef {
-            field: Gfb3Field::Dbh,
+            field: GfiField::Dbh,
             column_name: "DBH",
             dtype: DataType::Float64,
             // Null for dead trees (Status == "1").
             nullable: true,
         },
         FieldDef {
-            field: Gfb3Field::Species,
+            field: GfiField::Species,
             column_name: "Species",
             dtype: DataType::String,
             nullable: true,
         },
         FieldDef {
-            field: Gfb3Field::Dsn,
+            field: GfiField::Dsn,
             column_name: "in_dsn",
             dtype: DataType::String,
             nullable: false,
@@ -86,42 +86,47 @@ pub fn gfb3_field_defs() -> Vec<FieldDef> {
     ]
 }
 
-/// Canonical GFB3 export column order (core + optional inventory extras).
-/// Only columns present in the frame are written.
-pub fn gfb3_export_columns() -> &'static [&'static str] {
+/// Canonical GFI export column order. Remaining columns are appended after
+/// `in_dsn` in the order they appear on the frame.
+pub fn gfi_export_columns() -> &'static [&'static str] {
     &[
         "PlotID",
-        "TreeID",
-        "YR",
-        "PlotYR",
-        "PrevYR",
-        "PrevDBH",
-        "Status",
-        "DBH",
-        "Species",
-        "in_dsn",
         "Latitude",
         "Longitude",
         "PA",
+        "TreeID",
+        "Species",
+        "Status",
+        "DBH",
+        "YR",
+        "PrevDBH",
+        "PrevYR",
+        "Note",
         "EXPAN",
+        "in_dsn",
     ]
 }
 
-/// GFB2 = GFB3 without Status and Prev* lag columns.
-pub fn gfb2_export_columns() -> &'static [&'static str] {
+/// The single-inventory table is the paired table without Status and Prev* lag columns. Leftovers follow `in_dsn`.
+pub fn gfi_single_export_columns() -> &'static [&'static str] {
     &[
         "PlotID",
-        "TreeID",
-        "YR",
-        "PlotYR",
-        "DBH",
-        "Species",
-        "in_dsn",
         "Latitude",
         "Longitude",
         "PA",
+        "TreeID",
+        "Species",
+        "DBH",
+        "YR",
+        "Note",
         "EXPAN",
+        "in_dsn",
     ]
+}
+
+/// Pairing columns that must not reappear on the GFI table as leftovers.
+pub fn gfi_single_hidden_columns() -> &'static [&'static str] {
+    &["Status", "PrevYR", "PrevDBH"]
 }
 
 /// How to populate the tree-level `EXPAN` (expansion factor) column.
@@ -133,6 +138,47 @@ pub enum ExpanSpec {
     Constant(f64),
     /// Leave EXPAN blank (null) so the contributor can fill it later.
     Blank,
+}
+
+/// True when non-null PA values look like square metres, not hectares
+/// (typical inventory plots are 0.01–25 ha; 400 m² is a common 20×20 m plot).
+pub fn pa_looks_like_square_meters(df: &DataFrame) -> bool {
+    let Ok(pa) = df.column("PA") else {
+        return false;
+    };
+    let Ok(pa) = pa.cast(&DataType::Float64) else {
+        return false;
+    };
+    let Ok(ca) = pa.f64() else {
+        return false;
+    };
+    let mut min = f64::MAX;
+    let mut any = false;
+    for v in ca.into_iter().flatten() {
+        if v > 0.0 {
+            any = true;
+            min = min.min(v);
+        }
+    }
+    any && min >= 100.0
+}
+
+/// Convert PA from m² to hectares (÷ 10 000) when `convert` is true.
+pub fn with_pa_hectares(df: DataFrame, convert_from_m2: bool) -> PolarsResult<DataFrame> {
+    if !convert_from_m2 {
+        return Ok(df);
+    }
+    let names: std::collections::HashSet<String> = df
+        .get_column_names()
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    if !names.contains("PA") {
+        return Ok(df);
+    }
+    df.lazy()
+        .with_columns([(col("PA").cast(DataType::Float64) / lit(10_000.0f64)).alias("PA")])
+        .collect()
 }
 
 /// Add or replace `EXPAN` according to `spec`.
@@ -197,24 +243,59 @@ pub fn with_plot_yr(df: DataFrame) -> PolarsResult<DataFrame> {
         .collect()
 }
 
-/// Project a frame to `wanted` columns that exist, preserving `wanted` order.
-pub fn select_export_columns(df: DataFrame, wanted: &[&str]) -> PolarsResult<DataFrame> {
-    let present: std::collections::HashSet<String> = df
+/// Rename `notes` / `Notes` / `NOTE` to canonical `Note` when that name is free.
+fn rename_note_column(df: DataFrame) -> PolarsResult<DataFrame> {
+    if df.get_column_names().iter().any(|n| n.as_str() == "Note") {
+        return Ok(df);
+    }
+    let alias = ["notes", "Notes", "NOTE", "note"]
+        .into_iter()
+        .find(|n| df.get_column_names().iter().any(|c| c.as_str() == *n));
+    match alias {
+        Some(old) => df
+            .lazy()
+            .rename([old], ["Note"], true)
+            .collect(),
+        None => Ok(df),
+    }
+}
+
+/// Project a frame to `wanted` columns that exist, then append any leftover
+/// columns (except `exclude` and internal `_…` names) in frame order.
+pub fn select_export_columns(
+    df: DataFrame,
+    wanted: &[&str],
+    exclude: &[&str],
+) -> PolarsResult<DataFrame> {
+    let df = rename_note_column(df)?;
+    let names: Vec<String> = df
         .get_column_names()
         .iter()
         .map(|s| s.to_string())
         .collect();
-    let cols: Vec<&str> = wanted
+    let present: std::collections::HashSet<&str> = names.iter().map(|s| s.as_str()).collect();
+    let mut cols: Vec<&str> = wanted
         .iter()
         .copied()
         .filter(|n| present.contains(*n))
         .collect();
+    let wanted_set: std::collections::HashSet<&str> = wanted.iter().copied().collect();
+    let exclude_set: std::collections::HashSet<&str> = exclude.iter().copied().collect();
+    for n in &names {
+        if n.is_empty() || n.starts_with('_') {
+            continue;
+        }
+        if wanted_set.contains(n.as_str()) || exclude_set.contains(n.as_str()) {
+            continue;
+        }
+        cols.push(n.as_str());
+    }
     df.select(cols)
 }
 
 /// Looks up a field definition by canonical column name.
 pub fn field_def_by_name(name: &str) -> Option<FieldDef> {
-    gfb3_field_defs().into_iter().find(|d| d.column_name == name)
+    gfi_field_defs().into_iter().find(|d| d.column_name == name)
 }
 
 // ---------------------------------------------------------------------------
@@ -442,5 +523,66 @@ mod tests {
         let expan = b.column("EXPAN").unwrap().f64().unwrap();
         assert!(expan.get(0).is_none());
         assert!(expan.get(1).is_none());
+    }
+
+    #[test]
+    fn pa_m2_converts_to_hectares_then_expan() {
+        let df = make_df(vec![Series::new("PA".into(), &[400.0f64])]);
+        assert!(pa_looks_like_square_meters(&df));
+        let df = with_pa_hectares(df, true).unwrap();
+        let pa = df.column("PA").unwrap().f64().unwrap().get(0).unwrap();
+        assert!((pa - 0.04).abs() < 1e-12);
+        let out = with_expan(df, ExpanSpec::FixedArea).unwrap();
+        let expan = out.column("EXPAN").unwrap().f64().unwrap().get(0).unwrap();
+        assert!((expan - 25.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn export_column_order_then_extras() {
+        let df = make_df(vec![
+            Series::new("YR".into(), &[1997u32]),
+            Series::new("notes".into(), &["keep"]),
+            Series::new("PlotID".into(), &["P1"]),
+            Series::new("Dmin".into(), &[5.0f64]),
+            Series::new("TreeID".into(), &["1"]),
+            Series::new("Species".into(), &["sp"]),
+            Series::new("Status".into(), &["0"]),
+            Series::new("DBH".into(), &[10.0f64]),
+            Series::new("PrevDBH".into(), &[9.0f64]),
+            Series::new("PrevYR".into(), &[1995u32]),
+            Series::new("Latitude".into(), &[-16.5f64]),
+            Series::new("Longitude".into(), &[-61.61f64]),
+            Series::new("PA".into(), &[0.04f64]),
+            Series::new("EXPAN".into(), &[25.0f64]),
+            Series::new("in_dsn".into(), &["in_bol_boltz_2023_m"]),
+            Series::new("PlotYR".into(), &["P1_1997"]),
+        ]);
+        let out = select_export_columns(df, gfi_export_columns(), &[]).unwrap();
+        let names: Vec<_> = out
+            .get_column_names()
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "PlotID",
+                "Latitude",
+                "Longitude",
+                "PA",
+                "TreeID",
+                "Species",
+                "Status",
+                "DBH",
+                "YR",
+                "PrevDBH",
+                "PrevYR",
+                "Note",
+                "EXPAN",
+                "in_dsn",
+                "Dmin",
+                "PlotYR",
+            ]
+        );
     }
 }

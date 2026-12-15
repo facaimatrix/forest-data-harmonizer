@@ -1,7 +1,7 @@
-//! Facai-style GFB3 / GFB2 diagnostic report.
+//! Facai-style GFI / GFI diagnostic report.
 //!
-//! Multi-census (GFB3) runs the full suite including Prev* consistency and growth.
-//! Single-census (GFB2) skips Prev*/growth checks that require paired inventories.
+//! Multi-census (GFI) runs the full suite including Prev* consistency and growth.
+//! Single-census (GFI) skips Prev*/growth checks that require paired inventories.
 
 use polars::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -345,7 +345,7 @@ fn bar_svg(
     )
 }
 
-/// Build a facai-style diagnostic report from a mapped GFB2/GFB3 frame.
+/// Build a facai-style diagnostic report from a mapped GFI/GFI frame.
 pub fn build_diagnostic_report(
     df: &DataFrame,
     census_type: CensusType,
@@ -1414,7 +1414,7 @@ pub fn write_diagnostic_pdf(
             .map(|c| if c.is_ascii() { c } else { '?' })
             .collect();
         let f = if bold { &font_b } else { &font };
-        let size = if bold && safe.starts_with("GFB") {
+        let size = if bold && safe.starts_with("GFI") {
             14.0
         } else if bold {
             11.0

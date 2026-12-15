@@ -112,8 +112,8 @@ const COUNTRIES = [
   {n:'Zambia',iso:'ZMB'},{n:'Zimbabwe',iso:'ZWE'},
 ];
 
-// GFB3 field definitions used in the Column Inventory step
-const GFB3_FIELDS_INFO = [
+// GFI field definitions used in the Column Inventory step
+const GFI_FIELDS_INFO = [
   { role: 'plot_id',   label: 'PlotID',    type: 'text',    multi: true,  required: true,  desc: 'Unique identifier for each plot. All trees in the same plot share this ID. Must be consistent across censuses. Can be built from multiple columns (e.g. site + plot number).' },
   { role: 'pa',        label: 'PA',        type: 'number',  multi: false, required: false, desc: 'Plot area in hectares (e.g. 1.0). Used for per-hectare density and, for fixed-area plots, to compute EXPAN = 1/PA. Can be a constant if all plots are the same size.' },
   { role: 'expan',     label: 'EXPAN',     type: 'number',  multi: false, required: false, desc: 'Expansion factor: trees per hectare represented by one measured tree. For fixed-area plots EXPAN = 1/PA. For other designs, enter a constant or leave blank to fill later. Not the same as plot-level TPH (which is n/PA or the sum of EXPAN).' },
@@ -122,8 +122,8 @@ const GFB3_FIELDS_INFO = [
   { role: 'tree_id',   label: 'TreeID',    type: 'text',    multi: true,  required: true,  desc: 'Persistent identifier linking the same physical tree across census years. Must be unique within a plot. Can be built from multiple columns (e.g. plot + tag number).' },
   { role: 'species',   label: 'Species',   type: 'text',    multi: false, required: false, desc: 'Species code or full name. Preferably a standardised code (genus_species or a local code). Can be a constant "Unknown" if not recorded.' },
   { role: 'dbh',       label: 'DBH',       type: 'number',  multi: false, required: true,  desc: 'Stem diameter at breast height (1.3 m). Will be stored in cm — specify the source unit below. Dead trees will have DBH set to null at export.' },
-  { role: 'yr',        label: 'YR',        type: 'integer', multi: false, required: true,  desc: 'Census year as a 4-digit integer (e.g. 2010). Used to compute PrevYR (the lag between successive censuses for each tree).' },
-  { role: 'status',    label: 'Status',    type: 'text',    multi: false, required: false, desc: 'Tree fate code. GFB3 uses: 0 = alive, 1 = dead, 2 = recruit, 9 = missing. Leave unassigned to have the app derive status automatically from the census structure.' },
+  { role: 'yr',        label: 'YR',        type: 'integer', multi: false, required: true,  desc: 'Census year as a 4-digit integer (e.g. 2010). Can be a column in this table, or looked up from another file or sheet by a key column (census code, campaign, plot). Used to compute PrevYR.' },
+  { role: 'status',    label: 'Status',    type: 'text',    multi: false, required: false, desc: 'Tree fate code. GFI uses: 0 = alive, 1 = dead, 2 = recruit, 9 = missing. Leave unassigned to have the app derive status automatically from the census structure.' },
 ];
 
 const ROLE_LABELS = {
@@ -147,6 +147,8 @@ const state = {
 
   loadResult: null,
   filePath:   null,
+  workbookSheets: [],
+  activeSheet: '',
   dataFormat: null,   // 'long' | 'wide'
 
   // Contact & dataset (step 3)
@@ -155,13 +157,14 @@ const state = {
   country:     '',    // ISO3 (derived)
   submitYear:  new Date().getFullYear(),
   censusType:  'multi', // 'single' | 'multi'
-  gfb3Dsn:   '',
+  gfiDsn:   '',
   siteName:  '',
   piName:    '',
   piEmail:   '',
   piSameAsContact: false,
   curatorName: '',
   dbhUnit:   'cm',
+  paUnit:    'auto', // 'auto' | 'hectares' | 'square_meters'
   censusYears: [],
   // Expansion factor (EXPAN) — tree-level weight
   fixedArea: true,          // default Yes
@@ -179,6 +182,19 @@ const state = {
     dbh:     { col: '' },
     yr:      { col: '' },
     status:  { col: '' },
+  },
+
+  // Measurement-year lookup (census code → year), from another file or sheet
+  yearLookup: {
+    enabled: false,
+    source: 'file',     // 'file' | 'sheet'
+    filePath: '',
+    sheet: '',
+    sheets: [],         // sheets in the lookup workbook, or other sheets of this workbook
+    columns: [],
+    mainKeyCol: '',
+    lookupKeyCol: '',
+    yearCol: '',
   },
 
   // Plot metadata lookup (Lat, Lon, PA from a separate file)
@@ -204,7 +220,7 @@ const state = {
   statusMode:   'derive', // 'derive' | 'column'
   disappearedTreatment: 'dead',
   deriveResult: null,
-  statusRemaps: {},      // source label → GFB3 code
+  statusRemaps: {},      // source label → GFI code
   statusVocab: null,     // rows from get_status_vocab
   statusVocabCol: null,  // column vocab was loaded for
   statusVocabLoading: false,
@@ -242,9 +258,12 @@ const state = {
     status: '',
     autoTried: false,
     autoPlotted: false,
+    boundaryPath: '',
+    boundaryGeojson: '',
+    colorByFlag: false,
   },
   convertView: {
-    inputPath: '',
+    inputPaths: [],
     outDir: '',
     baseName: '',
     formats: { csv: true, tsv: false, parquet: true, xlsx: false },
@@ -284,6 +303,121 @@ function clearError() { document.getElementById('error-bar').classList.remove('v
 function cols() { return state.loadResult ? state.loadResult.columns : []; }
 function usableCols() {
   return cols().filter(c => c && String(c).trim() && !String(c).startsWith('_unnamed_'));
+}
+
+function freshYearLookup() {
+  return {
+    enabled: false,
+    source: 'file',
+    filePath: '',
+    sheet: '',
+    sheets: [],
+    columns: [],
+    mainKeyCol: '',
+    lookupKeyCol: '',
+    yearCol: '',
+  };
+}
+
+function otherWorkbookSheets() {
+  return (state.workbookSheets || []).filter(s => s && s !== state.activeSheet);
+}
+
+function yearLookupReady() {
+  const y = state.yearLookup;
+  if (!y || !y.enabled) return false;
+  if (!y.mainKeyCol || !y.lookupKeyCol || !y.yearCol) return false;
+  if (y.source === 'sheet') return !!y.sheet && otherWorkbookSheets().includes(y.sheet);
+  if (!y.filePath) return false;
+  if (y.sheets.length > 0 && !y.sheet) return false;
+  return true;
+}
+
+function applyLoadResult(path, result) {
+  state.filePath = path;
+  state.loadResult = result;
+  state.workbookSheets = result.sheets || [];
+  state.activeSheet = result.active_sheet || '';
+  state.fa = freshFa();
+  state.yearLookup = freshYearLookup();
+  state.applyResult = null;
+  state.validationReport = null;
+  state.diagnosticReport = null;
+  state.deriveResult = null;
+  state.statusVocab = null;
+  state.statusVocabCol = null;
+  state.speciesResults = null;
+  state.speciesResolutions = {};
+  state.colRoles = {};
+  for (const s of result.suggested_mappings || []) {
+    if (!s.suggested_gfi_field) continue;
+    const roleMap = {
+      PlotId: 'plot_id', TreeId: 'tree_id', Yr: 'yr', Dbh: 'dbh',
+      Species: 'species', Status: 'status',
+      Latitude: 'lat', Longitude: 'lon', PA: 'pa',
+    };
+    const role = roleMap[s.suggested_gfi_field];
+    if (role) state.colRoles[s.source_column] = role;
+    if (role === 'yr' && !state.fa.yr.col) state.fa.yr.col = s.source_column;
+    if (role === 'status' && !state.fa.status.col) state.fa.status.col = s.source_column;
+    if (role === 'dbh' && !state.fa.dbh.col) state.fa.dbh.col = s.source_column;
+    if (role === 'species' && !state.fa.species.col) state.fa.species.col = s.source_column;
+    if (role === 'plot_id' && !state.fa.plotId.cols.length) state.fa.plotId.cols = [s.source_column];
+    if (role === 'tree_id' && !state.fa.treeId.cols.length) state.fa.treeId.cols = [s.source_column];
+    if (role === 'lat' && !state.fa.lat.col) state.fa.lat.col = s.source_column;
+    if (role === 'lon' && !state.fa.lon.col) state.fa.lon.col = s.source_column;
+    if (role === 'pa' && !state.fa.pa.col) state.fa.pa.col = s.source_column;
+  }
+  pruneFaToColumns(result.columns);
+  seedExactCanonicalCols(result.columns);
+  state.plotIdOrder = [];
+  state.treeIdOrder = [];
+  state.mapView.autoTried = false;
+  state.mapView.points = [];
+  state.mapView.status = '';
+  state.mapView.autoPlotted = false;
+  if (!state.mapView.latCol && state.fa.lat.col) state.mapView.latCol = state.fa.lat.col;
+  if (!state.mapView.lonCol && state.fa.lon.col) state.mapView.lonCol = state.fa.lon.col;
+  state.widePairs = (result.columns || [])
+    .map(c => { const m = c.match(/(\d{4})$/); return m ? { source_column: c, year: parseInt(m[1], 10) } : null; })
+    .filter(Boolean);
+}
+
+async function previewYearLookup(path, sheet) {
+  return invoke('preview_file', { path, sheet: sheet || null });
+}
+
+async function loadYearLookupSheetColumns() {
+  const y = state.yearLookup;
+  const others = otherWorkbookSheets();
+  y.sheets = others;
+  if (!y.sheet || !others.includes(y.sheet)) {
+    y.sheet = others[0] || '';
+    y.lookupKeyCol = '';
+    y.yearCol = '';
+  }
+  if (!state.filePath || !y.sheet) {
+    y.columns = [];
+    return;
+  }
+  y.columns = await previewYearLookup(state.filePath, y.sheet);
+  if (!y.columns.includes(y.lookupKeyCol)) y.lookupKeyCol = '';
+  if (!y.columns.includes(y.yearCol)) y.yearCol = '';
+}
+
+async function loadYearLookupFileColumns() {
+  const y = state.yearLookup;
+  if (!y.filePath) {
+    y.columns = [];
+    y.sheets = [];
+    return;
+  }
+  y.sheets = await invoke('list_workbook_sheets', { path: y.filePath }) || [];
+  if (y.sheet && !y.sheets.includes(y.sheet)) y.sheet = '';
+  if (!y.sheet && y.sheets.length) y.sheet = y.sheets[0];
+  y.columns = await previewYearLookup(y.filePath, y.sheet);
+  if (!y.columns.includes(y.lookupKeyCol)) y.lookupKeyCol = '';
+  if (!y.columns.includes(y.yearCol)) y.yearCol = '';
 }
 
 function freshFa() {
@@ -336,12 +470,13 @@ function buildMetadataPayload() {
     contact:        contactDisplayName() || null,
     contact_email:  state.contact.email || null,
     dbh_unit:       state.dbhUnit,
+    pa_unit:        state.paUnit || 'auto',
     census_years:   state.censusYears,
     census_type:    state.censusType,
   };
 }
 
-/** Prefer exact GFB3-like header names when fuzzy suggestion missed them. */
+/** Prefer exact GFI-like header names when fuzzy suggestion missed them. */
 function seedExactCanonicalCols(columns) {
   const list = columns || [];
   const norm = c => String(c).toLowerCase().replace(/[\s-]+/g, '_');
@@ -436,6 +571,14 @@ function renderSetup() {
     <p class="step-desc" style="margin-top:0">${t('step0.desc')}</p>
     <button class="btn btn-primary btn-lg" id="pick-file">${t('step0.pick')}</button>
     ${state.filePath ? `<p class="file-chosen" style="margin-top:.75rem;max-width:600px">${esc(state.filePath)}</p>` : ''}
+    ${(state.workbookSheets || []).length > 1 ? `
+      <div style="margin-top:.75rem;max-width:420px">
+        <label class="fa-sublabel" for="main-sheet">${t('step0.sheet')}</label>
+        <select id="main-sheet" style="width:100%;margin-top:.25rem;padding:.35rem .5rem;border:1px solid var(--border);border-radius:var(--radius);font-size:.85rem;font-family:inherit;background:var(--surface)">
+          ${state.workbookSheets.map(s => `<option value="${esc(s)}" ${s===state.activeSheet?'selected':''}>${esc(s)}</option>`).join('')}
+        </select>
+        <p class="step-desc" style="margin:.35rem 0 0">${t('step0.sheetHint')}</p>
+      </div>` : ''}
     ${gate}${preview}
 
     <p class="section-heading">${t('step3.title')}</p>
@@ -748,7 +891,7 @@ function renderPlotMetaSection() {
       ${showPa ? `<div class="fa-row">
         <div class="fa-left">
           <div class="fa-label">${t('fields.pa')}</div>
-          <div class="fa-type">${t('fields.numberHa')}</div>
+          <div class="fa-type">${t('fields.numberArea')}</div>
           <div class="fa-desc">${t('fields.paDesc')}</div>
         </div>
         <div class="fa-right">
@@ -757,7 +900,11 @@ function renderPlotMetaSection() {
             <span style="color:var(--text-muted);font-size:.78rem">${t('common.orConstant')}</span>
             <input type="number" step="any" id="fa-pa-lit" class="fa-text-input" value="${esc(fa.pa.literal)}"
               placeholder="${t('fields.phPa')}" style="width:90px" ${fa.pa.col?'disabled':''} />
-            <span style="font-size:.78rem;color:var(--text-muted)">${t('common.ha')}</span>
+            <div class="radio-group" style="display:flex;gap:.75rem;flex-wrap:wrap;font-size:.82rem">
+              <label><input type="radio" name="pa-unit" value="auto" ${state.paUnit==='auto'?'checked':''} /> ${t('fields.paUnitAuto')}</label>
+              <label><input type="radio" name="pa-unit" value="hectares" ${state.paUnit==='hectares'?'checked':''} /> ${t('fields.paUnitHa')}</label>
+              <label><input type="radio" name="pa-unit" value="square_meters" ${state.paUnit==='square_meters'?'checked':''} /> ${t('fields.paUnitM2')}</label>
+            </div>
           </div>
         </div>
       </div>` : ''}
@@ -888,8 +1035,7 @@ function renderStep4() {
         <div class="fa-desc">${t('step4.yrDesc')}</div>
       </div>
       <div class="fa-right">
-        ${colSelect('fa-yr', fa.yr.col)}
-        ${fa.yr.col ? sampleForCol(fa.yr.col) : ''}
+        ${renderYearAssignment()}
       </div>
     </div>`,
 
@@ -929,6 +1075,76 @@ function renderStep4() {
 }
 
 // ── Step 4 Wide ───────────────────────────────────────────────────────────────
+function renderYearAssignment() {
+  const y = state.yearLookup;
+  const fa = state.fa;
+  const others = otherWorkbookSheets();
+  const selStyle = 'min-width:200px;padding:.3rem .5rem;border:1px solid var(--border);border-radius:var(--radius);font-size:.82rem;font-family:inherit;background:var(--surface)';
+  const colOpts = (list, val, placeholder) => {
+    const opts = `<option value="">${placeholder}</option>` +
+      (list || []).map(c => `<option value="${esc(c)}" ${val===c?'selected':''}>${esc(c)}</option>`).join('');
+    return opts;
+  };
+
+  const columnBlock = !y.enabled ? `
+    ${colSelect('fa-yr', fa.yr.col)}
+    ${fa.yr.col ? sampleForCol(fa.yr.col) : ''}` : '';
+
+  let lookupBlock = '';
+  if (y.enabled) {
+    const sheetSource = others.length
+      ? `<label><input type="radio" name="yr-lookup-source" value="sheet" ${y.source==='sheet'?'checked':''} /> ${t('step4.yrLookupSheet')}</label>`
+      : `<p style="font-size:.78rem;color:var(--text-muted);margin:.2rem 0">${t('step4.yrNoOtherSheet')}</p>`;
+    const fileRow = y.source === 'file' ? `
+      <label class="fa-sublabel">${t('fields.lookupFile')}</label>
+      <div style="display:flex;align-items:center;gap:.5rem">
+        <input type="text" value="${esc(y.filePath)}" readonly
+          style="flex:1;font-size:.82rem;padding:.3rem .5rem;border:1px solid var(--border);border-radius:var(--radius);background:var(--surface)" />
+        <button type="button" class="btn btn-ghost" id="pick-year-lookup" style="font-size:.8rem;padding:.3rem .65rem">${t('common.browse')}</button>
+      </div>
+      ${y.sheets.length > 1 ? `
+        <label class="fa-sublabel">${t('step4.yrLookupSheetPick')}</label>
+        <select id="year-lookup-file-sheet" style="${selStyle}">
+          ${y.sheets.map(s => `<option value="${esc(s)}" ${y.sheet===s?'selected':''}>${esc(s)}</option>`).join('')}
+        </select>` : ''}` : '';
+    const sheetRow = y.source === 'sheet' ? `
+      <label class="fa-sublabel">${t('step4.yrLookupSheetPick')}</label>
+      <select id="year-lookup-sheet" style="${selStyle}">
+        ${colOpts(others, y.sheet, t('common.select'))}
+      </select>` : '';
+    const keysReady = (y.source === 'sheet' && y.sheet) || (y.source === 'file' && y.filePath);
+    const keyRows = keysReady ? `
+      <label class="fa-sublabel">${t('step4.yrMainKey')}</label>
+      <select id="year-main-key" style="${selStyle}">${colOpts(usableCols(), y.mainKeyCol, t('common.selectColumn'))}</select>
+      <label class="fa-sublabel">${t('step4.yrLookupKey')}</label>
+      <select id="year-lk-key" style="${selStyle}">${colOpts(y.columns, y.lookupKeyCol, t('common.select'))}</select>
+      <label class="fa-sublabel">${t('step4.yrValueCol')}</label>
+      <select id="year-value-col" style="${selStyle}">${colOpts(y.columns, y.yearCol, t('common.select'))}</select>` : '';
+
+    lookupBlock = `
+      <div style="margin-top:.65rem;padding:.75rem 1rem;background:var(--surface-alt,#f9f9f9);border:1px solid var(--border);border-radius:var(--radius)">
+        <p style="font-size:.78rem;color:var(--text-muted);margin:0 0 .55rem">${t('step4.yrLookupHint')}</p>
+        <div style="display:flex;flex-direction:column;gap:.35rem;font-size:.84rem;margin-bottom:.55rem">
+          <label><input type="radio" name="yr-lookup-source" value="file" ${y.source!=='sheet'?'checked':''} /> ${t('step4.yrLookupFile')}</label>
+          ${sheetSource}
+        </div>
+        <div class="form-grid" style="max-width:520px;row-gap:.5rem">
+          ${fileRow}
+          ${sheetRow}
+          ${keyRows}
+        </div>
+      </div>`;
+  }
+
+  return `
+    <div style="display:flex;flex-direction:column;gap:.35rem;font-size:.84rem;margin-bottom:.45rem">
+      <label><input type="radio" name="yr-source" value="column" ${y.enabled?'':'checked'} /> ${t('step4.yrFromColumn')}</label>
+      <label><input type="radio" name="yr-source" value="lookup" ${y.enabled?'checked':''} /> ${t('step4.yrFromLookup')}</label>
+    </div>
+    ${columnBlock}
+    ${lookupBlock}`;
+}
+
 function renderStep4Wide() {
   return state.wideStep === 0 ? renderStep4WideSub0() : renderStep4WideSub1();
 }
@@ -1200,7 +1416,7 @@ function buildStatusRemaps() {
 }
 
 function statusRemapsComplete() {
-  // Already GFB3-coded labels still count; require vocab loaded when using a column
+  // Already GFI-coded labels still count; require vocab loaded when using a column
   if (!activeStatusCol()) return false;
   if (state.statusVocabLoading || state.statusVocabCol !== activeStatusCol()) return false;
   if (!state.statusVocab || !state.statusVocab.length) return true; // empty column — allow continue
@@ -1348,7 +1564,7 @@ function renderStep7() {
     <h2>${t('step7.title')}</h2>
     <p class="step-desc">${isSingle ? t('step7.descSingle') : t('step7.descMulti')}</p>
     <div class="info-box" style="margin-bottom:1rem">
-      ${isSingle ? t('step7.gfb2SingleNote') : t('step7.gfb2MultiNote')}
+      ${isSingle ? t('step7.gfiSingleNote') : t('step7.gfiMultiNote')}
       <div style="margin-top:.5rem">${t('step7.formatNote')}</div>
     </div>
     <label style="display:flex;align-items:flex-start;gap:.5rem;margin-bottom:1rem;font-size:.88rem;cursor:pointer">
@@ -1369,7 +1585,7 @@ function renderStep7() {
         </div>
       </div>
       <label>${t('step7.baseName')}</label>
-      <input type="text" id="f-basename" value="${esc(state.gfb3Dsn || 'dataset')}" />
+      <input type="text" id="f-basename" value="${esc(state.gfiDsn || 'dataset')}" />
     </div>
     <p class="section-heading" style="margin-top:0">${t('step7.formats')}</p>
     <div class="export-formats">
@@ -1448,6 +1664,8 @@ function fmtRule(r) {
     OrphanDeadFirstCensus: t('rule.orphanDead'),
     RecruitAtMinYear: t('rule.recruitMinYear'),
     NoPersistentTreeId: t('rule.noPersistentTreeId'),
+    AliveMissingDbh: t('rule.aliveMissingDbh'),
+    PlotAreaLooksLikeM2: t('rule.plotAreaM2'),
   }[r] || r;
 }
 function fmtGateError(e) {
@@ -1469,6 +1687,8 @@ function fmtValidationMessage(f) {
     OrphanDeadFirstCensus: 'validation.orphanDead',
     RecruitAtMinYear: 'validation.recruitMinYear',
     NoPersistentTreeId: 'validation.noPersistentTreeId',
+    AliveMissingDbh: 'validation.aliveMissingDbh',
+    PlotAreaLooksLikeM2: 'validation.plotAreaM2',
   };
   const key = keyMap[f.rule];
   if (key) return t(key, { count, values });
@@ -1480,6 +1700,8 @@ function fmtAction(a) {
     DropRows: t('action.dropRows'),
     RecodeToMissing: t('action.recodeMissing'),
     NullifyDbh: t('action.nullifyDbh'),
+    RecodeToDead: t('action.recodeDead'),
+    ConvertPaToHectares: t('action.convertPa'),
     ContributorMapping: t('action.contributorMapping'),
     EscalateToCurationLog: t('action.escalateLog'),
     ReviewAndConfirm: t('action.reviewConfirm'),
@@ -1487,8 +1709,23 @@ function fmtAction(a) {
 }
 
 function buildCurationLog() {
-  const lines = [
-    `${t('curation.dataset')} ${state.gfb3Dsn}`,
+  const findings = state.validationReport?.findings || [];
+  const lineFor = f =>
+    `  ${curationFindingTag(f.severity)} ${fmtRule(f.rule)} (${f.row_count} ${t('common.rows')}) — ${fmtValidationMessage(f)}`;
+  const dup = findings.filter(f => f.rule === 'DuplicateTreeWithinPlotYear').map(lineFor);
+  const missing = findings.filter(f =>
+    ['AliveMissingDbh', 'UnknownStatus', 'DeadTreeHasDbh'].includes(f.rule)
+  ).map(lineFor);
+  const exclusions = findings.filter(f =>
+    ['RecruitMissingDbh', 'OrphanDeadFirstCensus'].includes(f.rule)
+  ).map(lineFor);
+  const notes = findings.filter(f =>
+    !['DuplicateTreeWithinPlotYear', 'AliveMissingDbh', 'UnknownStatus', 'DeadTreeHasDbh',
+      'RecruitMissingDbh', 'OrphanDeadFirstCensus'].includes(f.rule)
+  ).map(lineFor);
+  const section = (header, items) => [header, ...(items.length ? items : [''])];
+  return [
+    `${t('curation.dataset')} ${state.gfiDsn}`,
     `${t('curation.country')} ${state.country}`,
     `${t('curation.site')} ${state.siteName}`,
     `${t('curation.pi')} ${state.piName}`,
@@ -1498,19 +1735,19 @@ function buildCurationLog() {
     `${t('curation.dateProcessed')} ${new Date().toISOString().slice(0,10)}`,
     t('curation.sectionSource'),
     `  ${state.filePath?(state.filePath.split(/[/\\]/).pop()):''}`,
-    t('curation.sectionPivot'), ``,
-    t('curation.sectionDuplicate'), ``,
-    t('curation.sectionMissing'), ``,
-    t('curation.sectionSpecies'), ``,
-    t('curation.sectionExclusions'), ``,
-    t('curation.sectionNotes'),
-  ];
-  if (state.validationReport) {
-    state.validationReport.findings.filter(f=>f.severity==='Escalate').forEach(f=>{
-      lines.push(`  ${t('curation.autoFlagged')} ${fmtRule(f.rule)} (${f.row_count} ${t('common.rows')}) — ${fmtValidationMessage(f)}`);
-    });
-  }
-  return lines.join('\n');
+    ...section(t('curation.sectionPivot'), []),
+    ...section(t('curation.sectionDuplicate'), dup),
+    ...section(t('curation.sectionMissing'), missing),
+    ...section(t('curation.sectionSpecies'), []),
+    ...section(t('curation.sectionExclusions'), exclusions),
+    ...section(t('curation.sectionNotes'), notes),
+  ].join('\n');
+}
+
+function curationFindingTag(sev) {
+  if (sev === 'AutoDrop') return t('curation.autoDrop');
+  if (sev === 'AutoRecode') return t('curation.autoRecode');
+  return t('curation.autoFlagged');
 }
 
 // ── Navigation ─────────────────────────────────────────────────────────────────
@@ -1589,7 +1826,11 @@ function inventoryValid() {
   if (!fa.plotId.cols.length) return { ok: false, reason: t('nav.reason.plotId') };
   if (!fa.treeId.cols.length) return { ok: false, reason: t('nav.reason.treeId') };
   if (!fa.dbh.col)            return { ok: false, reason: t('nav.reason.dbh') };
-  if (!fa.yr.col)             return { ok: false, reason: t('nav.reason.yr') };
+  if (state.yearLookup.enabled) {
+    if (!yearLookupReady()) return { ok: false, reason: t('nav.reason.yrLookup') };
+  } else if (!fa.yr.col) {
+    return { ok: false, reason: t('nav.reason.yr') };
+  }
   return { ok: true, reason: '' };
 }
 
@@ -1664,55 +1905,22 @@ function attachHandlers() {
     if (!path) return;
     showLoading(t('loading.reading'));
     try {
-      const result = await invoke('load_file', { path });
-      state.filePath = path;
-      state.loadResult = result;
-      // New file → clear prior field picks (stale "PlotID" etc. breaks concat mapping)
-      state.fa = freshFa();
-      state.applyResult = null;
-      state.validationReport = null;
-      state.diagnosticReport = null;
-      state.deriveResult = null;
-      state.statusVocab = null;
-      state.statusVocabCol = null;
-      state.speciesResults = null;
-      state.speciesResolutions = {};
-      // Seed colRoles from suggestions
-      state.colRoles = {};
-      for (const s of result.suggested_mappings) {
-        if (!s.suggested_gfb3_field) continue;
-        const roleMap = {
-          PlotId: 'plot_id', TreeId: 'tree_id', Yr: 'yr', Dbh: 'dbh',
-          Species: 'species', Status: 'status',
-          Latitude: 'lat', Longitude: 'lon', PA: 'pa',
-        };
-        const role = roleMap[s.suggested_gfb3_field];
-        if (role) state.colRoles[s.source_column] = role;
-        if (role === 'yr' && !state.fa.yr.col) state.fa.yr.col = s.source_column;
-        if (role === 'status' && !state.fa.status.col) state.fa.status.col = s.source_column;
-        if (role === 'dbh' && !state.fa.dbh.col) state.fa.dbh.col = s.source_column;
-        if (role === 'species' && !state.fa.species.col) state.fa.species.col = s.source_column;
-        if (role === 'plot_id' && !state.fa.plotId.cols.length) state.fa.plotId.cols = [s.source_column];
-        if (role === 'tree_id' && !state.fa.treeId.cols.length) state.fa.treeId.cols = [s.source_column];
-        if (role === 'lat' && !state.fa.lat.col) state.fa.lat.col = s.source_column;
-        if (role === 'lon' && !state.fa.lon.col) state.fa.lon.col = s.source_column;
-        if (role === 'pa' && !state.fa.pa.col) state.fa.pa.col = s.source_column;
-      }
-      pruneFaToColumns(result.columns);
-      seedExactCanonicalCols(result.columns);
-      state.plotIdOrder = []; state.treeIdOrder = [];
-      state.mapView.autoTried = false;
-      state.mapView.points = [];
-      state.mapView.status = '';
-      state.mapView.autoPlotted = false;
-      // Seed map cols from field assignment / suggestions
-      if (!state.mapView.latCol && state.fa.lat.col) state.mapView.latCol = state.fa.lat.col;
-      if (!state.mapView.lonCol && state.fa.lon.col) state.mapView.lonCol = state.fa.lon.col;
-      state.widePairs = result.columns
-        .map(c => { const m = c.match(/(\d{4})$/); return m ? { source_column: c, year: parseInt(m[1],10) } : null; })
-        .filter(Boolean);
+      const result = await invoke('load_file', { path, sheet: null });
+      applyLoadResult(path, result);
     } catch(e) { showError(String(e)); }
     finally { hideLoading(); collectStep3Dom(); render(); }
+  }));
+
+  el('main-sheet', sel => sel.addEventListener('change', async e => {
+    const sheet = e.target.value;
+    if (!state.filePath || !sheet || sheet === state.activeSheet) return;
+    clearError();
+    showLoading(t('loading.reading'));
+    try {
+      const result = await invoke('load_file', { path: state.filePath, sheet });
+      applyLoadResult(state.filePath, result);
+    } catch (err) { showError(String(err)); }
+    finally { hideLoading(); render(); }
   }));
 
   // Step 1
@@ -1755,6 +1963,7 @@ function attachHandlers() {
     render();
   }));
   qsa('input[name="dbh-unit"]',   r => r.addEventListener('change', e => { state.dbhUnit = e.target.value; }));
+  qsa('input[name="pa-unit"]',    r => r.addEventListener('change', e => { state.paUnit = e.target.value; }));
   qsa('input[name="census-type"]',r => r.addEventListener('change', e => {
     state.censusType = e.target.value;
     if (state.censusType === 'single') state.dataFormat = 'long';
@@ -1768,6 +1977,67 @@ function attachHandlers() {
                   'fa-lat':'lat', 'fa-lon':'lon', 'fa-pa':'pa', 'fa-status':'status' };
     if (map[id]) { state.fa[map[id]].col = v; render(); }
   }));
+
+  qsa('input[name="yr-source"]', r => r.addEventListener('change', async e => {
+    const enabled = e.target.value === 'lookup';
+    state.yearLookup.enabled = enabled;
+    if (enabled) state.fa.yr.col = '';
+    if (enabled && state.yearLookup.source === 'sheet') {
+      showLoading(t('loading.lookup'));
+      try { await loadYearLookupSheetColumns(); }
+      catch (err) { showError(String(err)); }
+      finally { hideLoading(); }
+    }
+    render();
+  }));
+  qsa('input[name="yr-lookup-source"]', r => r.addEventListener('change', async e => {
+    state.yearLookup.source = e.target.value === 'sheet' ? 'sheet' : 'file';
+    state.yearLookup.lookupKeyCol = '';
+    state.yearLookup.yearCol = '';
+    showLoading(t('loading.lookup'));
+    try {
+      if (state.yearLookup.source === 'sheet') await loadYearLookupSheetColumns();
+      else if (state.yearLookup.filePath) await loadYearLookupFileColumns();
+      else { state.yearLookup.columns = []; state.yearLookup.sheets = []; }
+    } catch (err) { showError(String(err)); }
+    finally { hideLoading(); render(); }
+  }));
+  el('pick-year-lookup', btn => btn.addEventListener('click', async () => {
+    const path = await openDialog({ multiple: false, filters: [{ name: t('common.dataFiles'), extensions: ['xlsx','xls','csv','tsv','txt','parquet'] }] });
+    if (!path) return;
+    clearError();
+    showLoading(t('loading.lookup'));
+    try {
+      state.yearLookup.source = 'file';
+      state.yearLookup.filePath = path;
+      state.yearLookup.sheet = '';
+      state.yearLookup.lookupKeyCol = '';
+      state.yearLookup.yearCol = '';
+      await loadYearLookupFileColumns();
+      render();
+    } catch (err) { showError(String(err)); }
+    finally { hideLoading(); }
+  }));
+  const onYearSheet = async (sheet) => {
+    if (!sheet) return;
+    clearError();
+    showLoading(t('loading.lookup'));
+    try {
+      state.yearLookup.sheet = sheet;
+      const path = state.yearLookup.source === 'sheet' ? state.filePath : state.yearLookup.filePath;
+      state.yearLookup.columns = await previewYearLookup(path, sheet);
+      if (!state.yearLookup.columns.includes(state.yearLookup.lookupKeyCol)) state.yearLookup.lookupKeyCol = '';
+      if (!state.yearLookup.columns.includes(state.yearLookup.yearCol)) state.yearLookup.yearCol = '';
+      render();
+    } catch (err) { showError(String(err)); }
+    finally { hideLoading(); }
+  };
+  bindS('year-lookup-sheet', onYearSheet);
+  bindS('year-lookup-file-sheet', onYearSheet);
+  bindS('year-main-key', v => { state.yearLookup.mainKeyCol = v; refreshNav(); });
+  bindS('year-lk-key', v => { state.yearLookup.lookupKeyCol = v; refreshNav(); });
+  bindS('year-value-col', v => { state.yearLookup.yearCol = v; refreshNav(); });
+
   // Step 4 long — prefix: update state + preview in-place (NO full render — avoids scroll jump)
   el('fa-plotid-prefix', inp => {
     inp.addEventListener('input', e => {
@@ -1856,26 +2126,67 @@ function attachHandlers() {
   bindS('map-crs', v => {
     state.mapView.crs = v;
     state.mapView.points = [];
+    state.mapView.colorByFlag = false;
     state.mapView.autoPlotted = false;
     state.mapView.status = '';
     render();
   });
   bind('map-utm-zone', v => { state.mapView.utmZone = v; });
   el('map-plot-btn', btn => btn.addEventListener('click', () => loadAndPlotMapPoints()));
+  el('map-check-btn', btn => btn.addEventListener('click', () => checkCoordinates()));
+  el('map-pick-boundary', btn => btn.addEventListener('click', async () => {
+    const path = await openDialog({
+      multiple: false,
+      filters: [{ name: t('plotMap.boundaryFiles'), extensions: ['geojson', 'json', 'shp'] }],
+    });
+    if (!path) return;
+    state.mapView.boundaryPath = path;
+    render();
+  }));
+  el('map-clear-boundary', btn => btn.addEventListener('click', () => {
+    state.mapView.boundaryPath = '';
+    render();
+  }));
   el('map-save-html', btn => btn.addEventListener('click', () => savePlotMapHtml()));
 
   // Format conversion workspace
   el('convert-pick-input', btn => btn.addEventListener('click', async () => {
     clearError();
-    const path = await openDialog({
-      multiple: false,
+    const picked = await openDialog({
+      multiple: true,
       filters: [{ name: t('common.dataFiles'), extensions: ['xlsx', 'xls', 'csv', 'tsv', 'txt', 'parquet'] }],
     });
-    if (!path) return;
+    if (!picked) return;
+    const paths = (Array.isArray(picked) ? picked : [picked]).filter(Boolean);
+    if (!paths.length) return;
     const cv = state.convertView;
-    cv.inputPath = path;
-    cv.baseName = stemOf(path);
-    if (!cv.outDir) cv.outDir = dirnameOf(path);
+    const seen = new Set(cv.inputPaths);
+    for (const p of paths) {
+      if (!seen.has(p)) {
+        seen.add(p);
+        cv.inputPaths.push(p);
+      }
+    }
+    if (cv.inputPaths.length === 1) cv.baseName = stemOf(cv.inputPaths[0]);
+    else cv.baseName = '';
+    if (!cv.outDir) cv.outDir = dirnameOf(cv.inputPaths[0]);
+    cv.result = null;
+    render();
+  }));
+  el('convert-clear-inputs', btn => btn.addEventListener('click', () => {
+    const cv = state.convertView;
+    cv.inputPaths = [];
+    cv.baseName = '';
+    cv.result = null;
+    render();
+  }));
+  qsa('.convert-remove-input', btn => btn.addEventListener('click', e => {
+    const idx = parseInt(e.currentTarget.dataset.idx, 10);
+    const cv = state.convertView;
+    if (Number.isNaN(idx) || idx < 0 || idx >= cv.inputPaths.length) return;
+    cv.inputPaths.splice(idx, 1);
+    if (cv.inputPaths.length === 1) cv.baseName = stemOf(cv.inputPaths[0]);
+    else if (!cv.inputPaths.length) cv.baseName = '';
     cv.result = null;
     render();
   }));
@@ -1897,21 +2208,27 @@ function attachHandlers() {
   el('convert-run', btn => btn.addEventListener('click', async () => {
     clearError();
     const cv = state.convertView;
-    if (!cv.inputPath) { showError(t('convert.needInput')); return; }
+    if (!cv.inputPaths.length) { showError(t('convert.needInput')); return; }
     if (!cv.outDir) { showError(t('convert.needOutDir')); return; }
     const formats = Object.entries(cv.formats).filter(([, on]) => on).map(([k]) => k);
     if (!formats.length) { showError(t('convert.needFormat')); return; }
-    showLoading(t('convert.loading'));
+    const n = cv.inputPaths.length;
+    showLoading(n > 1 ? t('convert.loadingBatch', { count: n }) : t('convert.loading'));
     try {
       const result = await invoke('convert_file_formats', {
         request: {
-          input_path: cv.inputPath,
+          input_paths: cv.inputPaths,
           output_dir: cv.outDir,
-          base_name: (cv.baseName || '').trim() || null,
+          base_name: n === 1 ? ((cv.baseName || '').trim() || null) : null,
           formats,
         },
       });
       cv.result = result;
+      if (result.errors && result.errors.length && !result.results.length) {
+        showError(result.errors.map(e => `${e.input}: ${e.message}`).join('\n'));
+      } else if (result.errors && result.errors.length) {
+        showError(t('convert.partialErrors', { count: result.errors.length }));
+      }
       render();
     } catch (e) {
       showError(String(e));
@@ -2069,7 +2386,7 @@ function updateDsnPreview() {
     preview.innerHTML = dsn
       ? esc(dsn)
       : `<span style="color:var(--text-muted);font-style:italic">${t('step3.dsnEmpty')}</span>`;
-    state.gfb3Dsn = dsn;
+    state.gfiDsn = dsn;
   }
   refreshNav();
 }
@@ -2124,7 +2441,7 @@ async function advanceStep() {
   if (state.mode === 'diagnose' && state.step === STEP.MODE) {
     showLoading(t('loading.integrity'));
     try {
-      await invoke('use_raw_as_gfb3');
+      await invoke('use_raw_as_gfi');
       const result = await invoke('run_validation', { locale: appLocale() });
       state.validationReport = result.validation ?? result;
       state.diagnosticReport = result.diagnostic ?? null;
@@ -2179,7 +2496,7 @@ async function advanceStep() {
     try {
       state.applyResult = await invoke('apply_fields_mapping', {
         request: {
-          gfb3_dsn: state.gfb3Dsn,
+          gfi_dsn: state.gfiDsn,
           fields,
           dbh_unit: state.dbhUnit,
           status_remaps: [],
@@ -2220,7 +2537,7 @@ async function advanceStep() {
       );
       state.applyResult = await invoke('apply_wide_mapping', {
         request: {
-          gfb3_dsn:       state.gfb3Dsn,
+          gfi_dsn:       state.gfiDsn,
           identity_exprs: wideIdentityExprs,
           dbh_pairs:      state.widePairs.filter(p=>state.wideDbhCols.includes(p.source_column)&&p.year>0),
           status_remaps:     [],
@@ -2261,7 +2578,7 @@ async function advanceStep() {
         if (state.dataFormat === 'wide') {
           await invoke('apply_wide_mapping', {
             request: {
-              gfb3_dsn: state.gfb3Dsn,
+              gfi_dsn: state.gfiDsn,
               identity_exprs: buildFieldExprs().filter(f => !['DBH', 'YR'].includes(f.target_col)),
               dbh_pairs: state.widePairs.filter(p => state.wideDbhCols.includes(p.source_column) && p.year > 0),
               status_remaps: remaps,
@@ -2271,7 +2588,7 @@ async function advanceStep() {
         } else {
           await invoke('apply_fields_mapping', {
             request: {
-              gfb3_dsn: state.gfb3Dsn,
+              gfi_dsn: state.gfiDsn,
               fields: buildFieldExprs(),
               dbh_unit: state.dbhUnit,
               status_remaps: remaps,
@@ -2331,7 +2648,7 @@ function collectStep3Dom() {
   state.dbhUnit = ru ? ru.value : state.dbhUnit;
   const rc = document.querySelector('input[name="census-type"]:checked');
   state.censusType = rc ? rc.value : state.censusType;
-  state.gfb3Dsn = computeDsn();
+  state.gfiDsn = computeDsn();
 }
 
 // ── Build field expressions from fa state ─────────────────────────────────────
@@ -2368,8 +2685,27 @@ function buildFieldExprs() {
   // Single-column measurement fields
   if (fa.dbh.col && real.has(fa.dbh.col))
     fields.push({ kind:'column', target_col:'DBH', source: fa.dbh.col });
-  if (fa.yr.col && real.has(fa.yr.col))
+  if (yearLookupReady()) {
+    const y = state.yearLookup;
+    const path = y.source === 'sheet' ? state.filePath : y.filePath;
+    fields.push({
+      kind: 'lookup',
+      target_col: 'YR',
+      lookup_path: path,
+      lookup_sheet: y.sheet || null,
+      main_key: y.mainKeyCol,
+      lookup_key: y.lookupKeyCol,
+      value_col: y.yearCol,
+      value_cast: 'year',
+    });
+  } else if (fa.yr.col && real.has(fa.yr.col)) {
     fields.push({ kind:'year_from_column', target_col:'YR', source: fa.yr.col });
+  }
+  const norm = c => String(c).toLowerCase().replace(/[\s-]+/g, '_');
+  const prevYrCol = [...real].find(c => ['prevyr','prev_yr','previous_year','prev_year'].includes(norm(c)));
+  if (prevYrCol) fields.push({ kind:'year_from_column', target_col:'PrevYR', source: prevYrCol });
+  const prevDbhCol = [...real].find(c => ['prevdbh','prev_dbh','previous_dbh'].includes(norm(c)));
+  if (prevDbhCol) fields.push({ kind:'column', target_col:'PrevDBH', source: prevDbhCol });
   if (fa.species.col && real.has(fa.species.col))
     fields.push({ kind:'column', target_col:'Species', source: fa.species.col });
 
@@ -2417,8 +2753,8 @@ async function exportDiagnostic(format) {
     return;
   }
   const isMulti = (state.diagnosticReport.census_type || state.censusType) === 'multi';
-  const suffix = isMulti ? '_gfb3_report' : '_gfb2_report';
-  const base = (state.diagnosticReport.dataset_name || state.gfb3Dsn || 'dataset').replace(/[^\w\-]+/g, '_');
+  const suffix = isMulti ? '_gfi_report' : '_gfi_single_report';
+  const base = (state.diagnosticReport.dataset_name || state.gfiDsn || 'dataset').replace(/[^\w\-]+/g, '_');
   const ext = format === 'pdf' ? 'pdf' : 'html';
   const filters = format === 'pdf'
     ? [{ name: t('dialog.filterPdf'), extensions: ['pdf'] }]
@@ -2455,7 +2791,7 @@ async function exportDiagnostic(format) {
 async function doExport() {
   clearError();
   const outDir  = state.exportOutDir || (document.getElementById('f-outdir') ||{}).value||'';
-  const base    = (document.getElementById('f-basename')||{}).value||state.gfb3Dsn||'dataset';
+  const base    = (document.getElementById('f-basename')||{}).value||state.gfiDsn||'dataset';
   const formats = [...document.querySelectorAll('input[name="fmt"]:checked')].map(e=>e.value);
   if (!outDir.trim()) { showError(t('error.chooseOutDir')); return; }
   if (!formats.length) { showError(t('error.chooseFormat')); return; }
@@ -2494,6 +2830,7 @@ let plotLeafletMap = null;
 let plotLeafletLayerGroup = null;
 let plotLeafletBaseLayers = null;
 let plotSymbolLegend = null;
+let plotCountryLayer = null;
 
 const MAP_SYMBOL_COLORS = [
   '#2d6a4f', '#457b9d', '#e76f51', '#f4a261', '#e9c46a', '#2a9d8f',
@@ -2504,6 +2841,25 @@ const MAP_SYMBOL_COLORS = [
 const MAP_SYMBOL_DEFAULT = '#52b788';
 const MAP_SYMBOL_OTHER = '#6c757d';
 const MAP_SYMBOL_MAX = 20;
+
+// OSM public tiles block desktop apps and file:// HTML (403). CARTO now
+// requires an API key. Esri World_* tiles match the working satellite layer.
+const MAP_TILE_STREET = {
+  url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}',
+  options: { attribution: 'Tiles © Esri', maxZoom: 19 },
+};
+const MAP_TILE_TERRAIN = {
+  url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}',
+  options: { attribution: 'Tiles © Esri', maxZoom: 19 },
+};
+const MAP_TILE_SATELLITE = {
+  url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+  options: { attribution: 'Tiles © Esri', maxZoom: 19 },
+};
+
+function leafletTile(spec) {
+  return L.tileLayer(spec.url, spec.options);
+}
 
 const MAP_CRS_OPTIONS = () => [
   { id: 'EPSG:4326', labelKey: 'crs.epsg4326' },
@@ -2569,18 +2925,54 @@ function stemOf(path) {
 function renderConvertView() {
   const cv = state.convertView;
   const fmts = cv.formats;
+  const paths = cv.inputPaths || [];
+  const multi = paths.length > 1;
   const result = cv.result;
-  const meta = result
-    ? `<p class="convert-meta">${esc(t('convert.meta', {
-        rows: Number(result.row_count || 0).toLocaleString(),
-        cols: Number(result.column_count || 0).toLocaleString(),
-      }))}</p>`
-    : '';
-  const outputs = result && Array.isArray(result.outputs) && result.outputs.length
-    ? `<ul class="convert-outputs">${result.outputs.map(p =>
-        `<li><code>${esc(p)}</code></li>`
-      ).join('')}</ul>`
-    : '';
+
+  const fileList = paths.length
+    ? `<ul class="convert-file-list">${paths.map((p, i) =>
+        `<li>
+          <code title="${esc(p)}">${esc(basenameOf(p))}</code>
+          <button type="button" class="btn btn-ghost convert-remove-input" data-idx="${i}" aria-label="${esc(t('convert.removeFile'))}">×</button>
+        </li>`
+      ).join('')}</ul>
+      <div class="convert-file-actions">
+        <span class="convert-file-count">${esc(t('convert.fileCount', { count: paths.length }))}</span>
+        <button type="button" class="btn btn-ghost" id="convert-clear-inputs">${esc(t('convert.clearInputs'))}</button>
+      </div>`
+    : `<p class="convert-empty">${esc(t('convert.noFiles'))}</p>`;
+
+  let summary = '';
+  if (result) {
+    const ok = (result.results || []).length;
+    const errN = (result.errors || []).length;
+    const outN = (result.results || []).reduce((n, r) => n + (r.outputs || []).length, 0);
+    summary = `<p class="convert-meta">${esc(t('convert.batchSummary', { ok, errors: errN, outputs: outN }))}</p>`;
+    const okItems = (result.results || []).map(r => {
+      const outs = (r.outputs || []).map(p => `<li><code>${esc(p)}</code></li>`).join('');
+      return `<div class="convert-result-block">
+        <div class="convert-result-head">${esc(basenameOf(r.input))}
+          <span class="convert-result-meta">${esc(t('convert.meta', {
+            rows: Number(r.row_count || 0).toLocaleString(),
+            cols: Number(r.column_count || 0).toLocaleString(),
+          }))}</span>
+        </div>
+        <ul class="convert-outputs">${outs}</ul>
+      </div>`;
+    }).join('');
+    const errItems = (result.errors || []).map(e =>
+      `<div class="convert-error-block"><strong>${esc(basenameOf(e.input))}</strong>: ${esc(e.message)}</div>`
+    ).join('');
+    summary += okItems + errItems;
+  }
+
+  const baseField = multi
+    ? `<p class="convert-hint">${esc(t('convert.baseNameBatchHint'))}</p>`
+    : `<div class="convert-field">
+        <label for="convert-basename">${esc(t('convert.baseName'))}</label>
+        <input type="text" id="convert-basename" value="${esc(cv.baseName)}" ${paths.length ? '' : 'disabled'} />
+      </div>`;
+
   return `<div class="convert-view">
     <div>
       <h2>${esc(t('convert.title'))}</h2>
@@ -2590,9 +2982,9 @@ function renderConvertView() {
       <div class="convert-field">
         <label>${esc(t('convert.inputLabel'))}</label>
         <div class="convert-row">
-          <input type="text" id="convert-input" readonly value="${esc(cv.inputPath)}" placeholder="${esc(t('convert.pickInput'))}" />
           <button type="button" class="btn btn-ghost" id="convert-pick-input">${esc(t('convert.pickInput'))}</button>
         </div>
+        ${fileList}
       </div>
       <div class="convert-field">
         <label>${esc(t('convert.formats'))}</label>
@@ -2610,15 +3002,11 @@ function renderConvertView() {
           <button type="button" class="btn btn-ghost" id="convert-pick-outdir">${esc(t('common.browse'))}</button>
         </div>
       </div>
-      <div class="convert-field">
-        <label for="convert-basename">${esc(t('convert.baseName'))}</label>
-        <input type="text" id="convert-basename" value="${esc(cv.baseName)}" />
-      </div>
+      ${baseField}
       <div class="convert-actions">
         <button type="button" class="btn btn-primary" id="convert-run">${esc(t('convert.run'))}</button>
       </div>
-      ${meta}
-      ${outputs}
+      ${summary}
     </div>
   </div>`;
 }
@@ -2679,13 +3067,22 @@ function renderMapView() {
         <label for="map-utm-zone">${esc(t('plotMap.utmZone'))}</label>
         <input type="number" id="map-utm-zone" min="1" max="60" value="${esc(mv.utmZone || '')}" style="padding:.35rem .45rem;border:1px solid var(--border);border-radius:var(--radius);width:5rem" />
       </div>` : ''}
+      <div class="plot-map-field" style="min-width:14rem">
+        <label>${esc(t('plotMap.boundary'))}</label>
+        <div class="convert-row">
+          <button type="button" class="btn btn-ghost" id="map-pick-boundary">${esc(t('plotMap.pickBoundary'))}</button>
+          ${mv.boundaryPath ? `<button type="button" class="btn btn-ghost" id="map-clear-boundary">${esc(t('plotMap.clearBoundary'))}</button>` : ''}
+        </div>
+        <div style="font-size:.75rem;color:var(--text-muted);margin-top:.25rem">${esc(mv.boundaryPath ? basenameOf(mv.boundaryPath) : t('plotMap.boundaryDefault'))}</div>
+      </div>
       <div class="plot-map-actions">
         <button type="button" class="btn btn-primary" id="map-plot-btn">${esc(t('plotMap.plot'))}</button>
+        <button type="button" class="btn btn-ghost" id="map-check-btn">${esc(t('plotMap.check'))}</button>
         <button type="button" class="btn btn-ghost" id="map-save-html" ${mv.points.length ? '' : 'disabled'}>${esc(t('plotMap.saveHtml'))}</button>
       </div>
       <div class="plot-map-status ${(!mv.latCol || !mv.lonCol) ? 'warn' : ''}" id="map-status">${esc(statusText)}</div>
     </div>
-    <p style="font-size:.78rem;color:var(--text-muted);margin:0">${esc(t('plotMap.crsHint'))}</p>
+    <p style="font-size:.78rem;color:var(--text-muted);margin:0">${esc(t('plotMap.crsHint'))} ${esc(t('plotMap.datumNote'))} ${esc(t('plotMap.credit'))}</p>
     <div class="plot-map-canvas-wrap">
       <div id="plot-map"></div>
     </div>
@@ -2745,11 +3142,85 @@ function colorForSymbol(symbol, colorMap, symbolCol) {
   return colorMap.get(key) || MAP_SYMBOL_OTHER;
 }
 
+function flagColor(flag) {
+  const f = String(flag || '');
+  if (f.includes('outside_country')) return '#b42318';
+  if (f.includes('far_from_group')) return '#b54708';
+  if (f.includes('ambiguous')) return '#9a6700';
+  if (f.includes('repaired:')) return '#6941c6';
+  if (f.includes('read_as ')) return '#175cd3';
+  return '#1b7f4e';
+}
+
+function drawCountryOutline() {
+  if (!plotLeafletMap) return;
+  if (plotCountryLayer) {
+    try { plotLeafletMap.removeLayer(plotCountryLayer); } catch (_) {}
+    plotCountryLayer = null;
+  }
+  const raw = state.mapView.boundaryGeojson;
+  if (!raw) return;
+  let data = raw;
+  if (typeof raw === 'string') {
+    try { data = JSON.parse(raw); } catch (_) { return; }
+  }
+  plotCountryLayer = L.geoJSON(data, {
+    style: { color: '#1b4332', weight: 1.5, fillColor: '#95d5b2', fillOpacity: 0.12 },
+  }).addTo(plotLeafletMap);
+  try { plotCountryLayer.bringToBack(); } catch (_) {}
+}
+
+function updateFlagLegend(points) {
+  if (!plotLeafletMap) return;
+  if (plotSymbolLegend) {
+    try { plotLeafletMap.removeControl(plotSymbolLegend); } catch (_) {}
+    plotSymbolLegend = null;
+  }
+  const present = new Set();
+  for (const p of points) {
+    const f = String(p.flag || '');
+    if (f.includes('outside_country')) present.add('outside');
+    else if (f.includes('far_from_group')) present.add('far');
+    else if (f.includes('ambiguous')) present.add('ambiguous');
+    else if (f.includes('repaired:')) present.add('repaired');
+    else if (f.includes('read_as ')) present.add('read');
+    else present.add('ok');
+  }
+  const rows = [
+    ['ok', 'plotMap.flagOk', '#1b7f4e'],
+    ['read', 'plotMap.flagRead', '#175cd3'],
+    ['repaired', 'plotMap.flagRepaired', '#6941c6'],
+    ['ambiguous', 'plotMap.flagAmbiguous', '#9a6700'],
+    ['far', 'plotMap.flagFar', '#b54708'],
+    ['outside', 'plotMap.flagOutside', '#b42318'],
+  ].filter(([id]) => present.has(id));
+  if (!rows.length) return;
+  plotSymbolLegend = L.control({ position: 'bottomleft' });
+  plotSymbolLegend.onAdd = () => {
+    const div = L.DomUtil.create('div', 'plot-map-legend');
+    L.DomEvent.disableClickPropagation(div);
+    L.DomEvent.disableScrollPropagation(div);
+    const title = document.createElement('div');
+    title.className = 'plot-map-legend-title';
+    title.textContent = t('plotMap.flagLegend');
+    div.appendChild(title);
+    for (const [, key, color] of rows) {
+      const row = document.createElement('div');
+      row.className = 'plot-map-legend-row';
+      row.innerHTML = `<span class="plot-map-legend-swatch" style="background:${color}"></span><span>${esc(t(key))}</span>`;
+      div.appendChild(row);
+    }
+    return div;
+  };
+  plotSymbolLegend.addTo(plotLeafletMap);
+}
+
 function destroyPlotLeaflet() {
   if (plotSymbolLegend && plotLeafletMap) {
     try { plotLeafletMap.removeControl(plotSymbolLegend); } catch (_) {}
     plotSymbolLegend = null;
   }
+  plotCountryLayer = null;
   if (plotLeafletMap) {
     try { plotLeafletMap.remove(); } catch (_) {}
     plotLeafletMap = null;
@@ -2806,21 +3277,9 @@ function initPlotMapLeaflet() {
   destroyPlotLeaflet();
   plotLeafletMap = L.map(elMap, { worldCopyJump: true }).setView([0, 0], 2);
 
-  const street = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-    attribution: '© OpenStreetMap',
-    maxZoom: 19,
-  });
-  const terrain = L.tileLayer('https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png', {
-    attribution: '© OpenStreetMap, © OpenTopoMap (CC-BY-SA)',
-    maxZoom: 17,
-  });
-  const satellite = L.tileLayer(
-    'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
-    {
-      attribution: 'Tiles © Esri',
-      maxZoom: 19,
-    }
-  );
+  const street = leafletTile(MAP_TILE_STREET);
+  const terrain = leafletTile(MAP_TILE_TERRAIN);
+  const satellite = leafletTile(MAP_TILE_SATELLITE);
   street.addTo(plotLeafletMap);
   plotLeafletBaseLayers = {
     [t('plotMap.layerStreet')]: street,
@@ -2829,6 +3288,7 @@ function initPlotMapLeaflet() {
   };
   L.control.layers(plotLeafletBaseLayers, null, { position: 'topright' }).addTo(plotLeafletMap);
   plotLeafletLayerGroup = L.layerGroup().addTo(plotLeafletMap);
+  drawCountryOutline();
   setTimeout(() => {
     plotLeafletMap.invalidateSize();
     if (state.mapView.points.length) drawPlotMapPoints(state.mapView.points);
@@ -2842,14 +3302,15 @@ function drawPlotMapPoints(points) {
     updatePlotSymbolLegend(new Map(), '');
     return;
   }
-  const symbolCol = state.mapView.symbolCol || '';
+  const byFlag = !!state.mapView.colorByFlag;
+  const symbolCol = byFlag ? '' : (state.mapView.symbolCol || '');
   const colorMap = mapSymbolColorMap(points, symbolCol);
   const canvasRenderer = L.canvas({ padding: 0.5 });
   const latLngs = [];
   for (const p of points) {
     const ll = [p.lat, p.lon];
     latLngs.push(ll);
-    const fill = colorForSymbol(p.symbol, colorMap, symbolCol);
+    const fill = byFlag ? flagColor(p.flag) : colorForSymbol(p.symbol, colorMap, symbolCol);
     const m = L.circleMarker(ll, {
       radius: 5,
       color: '#1b4332',
@@ -2859,16 +3320,81 @@ function drawPlotMapPoints(points) {
       renderer: canvasRenderer,
     });
     const tip = p.plot_id || p.label || `${p.lat.toFixed(5)}, ${p.lon.toFixed(5)}`;
+    const flagLine = byFlag && p.flag
+      ? `<br><span style="opacity:.85">${esc(p.flag)}</span>`
+      : '';
     const tipHtml = symbolCol && p.symbol != null && String(p.symbol).trim() !== ''
       ? `${esc(tip)}<br><span style="opacity:.85">${esc(symbolCol)}: ${esc(String(p.symbol))}</span>`
-      : esc(tip);
+      : `${esc(tip)}${flagLine}`;
     m.bindTooltip(tipHtml, { sticky: true, direction: 'top', opacity: 0.95 });
     plotLeafletLayerGroup.addLayer(m);
   }
-  updatePlotSymbolLegend(colorMap, symbolCol);
+  if (byFlag) updateFlagLegend(points);
+  else updatePlotSymbolLegend(colorMap, symbolCol);
+  drawCountryOutline();
   try {
-    plotLeafletMap.fitBounds(L.latLngBounds(latLngs).pad(0.15));
+    const bounds = L.latLngBounds(latLngs);
+    if (plotCountryLayer && plotCountryLayer.getBounds) {
+      try { bounds.extend(plotCountryLayer.getBounds()); } catch (_) {}
+    }
+    plotLeafletMap.fitBounds(bounds.pad(0.15));
   } catch (_) {}
+}
+
+async function checkCoordinates() {
+  clearError();
+  const mv = state.mapView;
+  if (!state.country) {
+    showError(t('plotMap.needCountry'));
+    return;
+  }
+  if (!mv.latCol || !mv.lonCol) {
+    showError(t('plotMap.pickCols'));
+    return;
+  }
+  const crsCode = resolveMapCrsCode();
+  if (!crsCode) {
+    showError(t('error.utmZoneInvalid'));
+    return;
+  }
+  showLoading(t('plotMap.checking'));
+  try {
+    const result = await invoke('interpret_locations', {
+      request: {
+        x_col: mv.lonCol,
+        y_col: mv.latCol,
+        declared_crs: crsCode,
+        country: state.country,
+        boundary_path: mv.boundaryPath || null,
+      },
+    });
+    if (state.loadResult && Array.isArray(result.columns)) {
+      state.loadResult.columns = result.columns;
+    }
+    mv.crs = 'EPSG:4326';
+    mv.colorByFlag = true;
+    mv.boundaryGeojson = result.boundary_geojson || '';
+    mv.points = (result.points || []).map(p => ({
+      lat: p.lat,
+      lon: p.lon,
+      label: p.plot_id || p.id,
+      plot_id: p.plot_id || null,
+      flag: p.flag || '',
+      symbol: null,
+    }));
+    mv.truncated = !!result.truncated;
+    const counts = Object.entries(result.counts || {})
+      .map(([flag, n]) => `${n} ${flag}`)
+      .join('; ');
+    const lead = result.warning ? `${t('plotMap.writtenWgs84')} ${result.warning}` : t('plotMap.checkOk');
+    mv.status = counts ? `${lead} ${counts}` : lead;
+    mv.autoPlotted = true;
+    render();
+  } catch (e) {
+    showError(String(e));
+  } finally {
+    hideLoading();
+  }
 }
 
 async function loadAndPlotMapPoints() {
@@ -2907,6 +3433,7 @@ async function loadAndPlotMapPoints() {
         });
       } catch (_) { /* skip bad row */ }
     }
+    mv.colorByFlag = false;
     mv.points = wgs;
     mv.truncated = !!result.truncated;
     mv.status = wgs.length
@@ -2975,9 +3502,9 @@ function fillFor(sym) {
   return colorMap[key] || otherColor;
 }
 const map = L.map('map');
-const street = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '© OpenStreetMap', maxZoom: 19 });
-const terrain = L.tileLayer('https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png', { attribution: '© OpenTopoMap', maxZoom: 17 });
-const satellite = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', { attribution: '© Esri', maxZoom: 19 });
+const street = L.tileLayer(${JSON.stringify(MAP_TILE_STREET.url)}, ${JSON.stringify(MAP_TILE_STREET.options)});
+const terrain = L.tileLayer(${JSON.stringify(MAP_TILE_TERRAIN.url)}, ${JSON.stringify(MAP_TILE_TERRAIN.options)});
+const satellite = L.tileLayer(${JSON.stringify(MAP_TILE_SATELLITE.url)}, ${JSON.stringify(MAP_TILE_SATELLITE.options)});
 street.addTo(map);
 L.control.layers({ [${layerStreet}]: street, [${layerTerrain}]: terrain, [${layerSatellite}]: satellite }).addTo(map);
 const layer = L.geoJSON(data, {
@@ -3023,7 +3550,7 @@ try { map.fitBounds(layer.getBounds().pad(0.15)); } catch (e) { map.setView([0,0
 
 function exportBaseName() {
   const fromField = (document.getElementById('f-basename') || {}).value;
-  const raw = (fromField || state.gfb3Dsn || computeDsn() || 'dataset').trim();
+  const raw = (fromField || state.gfiDsn || computeDsn() || 'dataset').trim();
   return raw.replace(/[^\w.\-]+/g, '_') || 'dataset';
 }
 
@@ -3058,7 +3585,7 @@ function openMapModal() {
   modal.classList.add('visible');
   if (!leafletMap && typeof L !== 'undefined') {
     leafletMap = L.map('map-container').setView([0, 0], 2);
-    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '© OpenStreetMap contributors', maxZoom: 18 }).addTo(leafletMap);
+    leafletTile(MAP_TILE_STREET).addTo(leafletMap);
     leafletMap.on('click', e => {
       const {lat, lng} = e.latlng;
       pickedLatLon = { lat: lat.toFixed(6), lon: lng.toFixed(6) };

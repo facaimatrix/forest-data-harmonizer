@@ -1,36 +1,36 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-use crate::schema::Gfb3Field;
+use crate::schema::GfiField;
 
-/// Maps a single source column to a GFB3 output field.
+/// Maps a single source column to a GFI output field.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ColumnMapping {
     /// Source column name as it appears in the contributor's file.
     pub source_column: String,
-    pub target_field: Gfb3Field,
+    pub target_field: GfiField,
 }
 
-/// Maps contributor status vocabulary to GFB3 status codes.
+/// Maps contributor status vocabulary to GFI status codes.
 ///
 /// Values not listed here are recoded to "9" (missing) per curation policy.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusRemap {
     /// Contributor's status value (e.g. "alive", "dead", "n/a").
     pub source_value: String,
-    /// GFB3 status code ("0", "1", "2", or "9").
+    /// GFI status code ("0", "1", "2", or "9").
     pub target_code: String,
     /// Optional note preserved in the curation log (required for "1" from
     /// anthropogenic-removal cases).
     pub note: Option<String>,
 }
 
-/// Full per-contributor mapping configuration.  Saved keyed to `gfb3_dsn`
+/// Full per-contributor mapping configuration.  Saved keyed to `gfi_dsn`
 /// so repeat submissions reuse it without re-entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContributorMapping {
     /// Contributor dataset identifier — unique key for storage and lookup.
-    pub gfb3_dsn: String,
+    pub gfi_dsn: String,
     pub column_mappings: Vec<ColumnMapping>,
     pub status_remaps: Vec<StatusRemap>,
     /// Whether the source data is in wide format and needs a melt/pivot step.
@@ -48,6 +48,16 @@ pub enum CensusType {
     #[default]
     Multi,
     Single,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PaUnit {
+    /// Infer from magnitude: values ≥ 100 are treated as m² (÷ 10 000).
+    #[default]
+    Auto,
+    Hectares,
+    SquareMeters,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -68,6 +78,9 @@ pub struct DatasetMetadata {
     pub census_years: Vec<u32>,
     #[serde(default)]
     pub census_type: CensusType,
+    /// Unit of the source PA column. Default Auto converts m²-looking values.
+    #[serde(default)]
+    pub pa_unit: PaUnit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,14 +91,14 @@ pub enum DbhUnit {
 
 impl ContributorMapping {
     /// Returns the target field for a given source column name, if mapped.
-    pub fn target_for(&self, source: &str) -> Option<Gfb3Field> {
+    pub fn target_for(&self, source: &str) -> Option<GfiField> {
         self.column_mappings
             .iter()
             .find(|m| m.source_column == source)
             .map(|m| m.target_field)
     }
 
-    /// Returns the GFB3 status code for a contributor status value.
+    /// Returns the GFI status code for a contributor status value.
     /// Falls back to "9" (missing) for unmapped values.
     pub fn remap_status<'a>(&'a self, source_value: &str) -> &'a str {
         self.status_remaps
@@ -103,45 +116,45 @@ impl ContributorMapping {
         // exact: normalized header equality
         // strong: normalized header contains alias (prefer longer tokens)
         // weak: last-resort contains (short / ambiguous tokens)
-        let rules: &[(Gfb3Field, &[&str], &[&str], &[&str])] = &[
+        let rules: &[(GfiField, &[&str], &[&str], &[&str])] = &[
             (
-                Gfb3Field::PlotId,
+                GfiField::PlotId,
                 &["plotid", "plot_id"],
                 &["plot"],
                 &["site"],
             ),
             (
-                Gfb3Field::TreeId,
+                GfiField::TreeId,
                 &["treeid", "tree_id"],
                 &["tree", "individual"],
                 &[], // never use bare "id" — matches subplot_id, register_unit_id, etc.
             ),
             (
-                Gfb3Field::Yr,
+                GfiField::Yr,
                 &["yr", "year"],
                 &["census_year", "survey_year", "measurement_date", "survey_date", "fecha_censo"],
                 &["date", "fecha", "datetime"],
             ),
             (
-                Gfb3Field::PrevYr,
+                GfiField::PrevYr,
                 &["prevyr", "prev_yr", "previous_year", "prev_year"],
                 &[],
                 &[],
             ),
             (
-                Gfb3Field::Status,
+                GfiField::Status,
                 &["status"],
                 &["condition", "fate"],
                 &["state"],
             ),
             (
-                Gfb3Field::Dbh,
+                GfiField::Dbh,
                 &["dbh", "d130", "d_bh"],
                 &["diameter", "diam"],
                 &[],
             ),
             (
-                Gfb3Field::Species,
+                GfiField::Species,
                 &["species", "taxon", "spp"],
                 &["scientific"],
                 &["sp"],
@@ -310,9 +323,9 @@ mod tests {
             "DBH".into(),
         ];
         let s = ContributorMapping::suggest_from_headers(&headers);
-        let tree = s.iter().find(|m| m.target_field == Gfb3Field::TreeId).unwrap();
+        let tree = s.iter().find(|m| m.target_field == GfiField::TreeId).unwrap();
         assert_eq!(tree.source_column, "TreeID");
-        let plot = s.iter().find(|m| m.target_field == Gfb3Field::PlotId).unwrap();
+        let plot = s.iter().find(|m| m.target_field == GfiField::PlotId).unwrap();
         assert_eq!(plot.source_column, "PlotID");
     }
 
@@ -320,7 +333,7 @@ mod tests {
     fn treeid_case_insensitive_exact() {
         let headers = vec!["tree_id".into(), "register_unit_id".into()];
         let s = ContributorMapping::suggest_from_headers(&headers);
-        let tree = s.iter().find(|m| m.target_field == Gfb3Field::TreeId).unwrap();
+        let tree = s.iter().find(|m| m.target_field == GfiField::TreeId).unwrap();
         assert_eq!(tree.source_column, "tree_id");
     }
 }

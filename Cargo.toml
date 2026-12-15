@@ -1,6 +1,6 @@
 [workspace]
 members = [
-    "crates/gfb3-core",
+    "crates/gfi-core",
     "apps/contributor/src-tauri",
 ]
 resolver = "2"
@@ -25,3 +25,29 @@ chrono      = { version = "0.4", features = ["serde"] }
 calamine        = "0.26"
 rust_xlsxwriter = "0"
 ureq            = { version = "2", features = ["json"] }
+
+# Debug Polars keeps enormous frames. Optimize just those crates in dev so
+# mapping and validation do not overflow the worker stack.
+[profile.dev.package.polars]
+opt-level = 2
+
+[profile.dev.package.polars-core]
+opt-level = 2
+
+[profile.dev.package.polars-lazy]
+opt-level = 2
+
+[profile.dev.package.polars-plan]
+opt-level = 2
+
+[profile.dev.package.polars-expr]
+opt-level = 2
+
+[profile.dev.package.polars-mem-engine]
+opt-level = 2
+
+[profile.dev.package.polars-compute]
+opt-level = 2
+
+[profile.dev.package.polars-row]
+opt-level = 2

@@ -1,5 +1,5 @@
 [package]
-name    = "gfb3-core"
+name    = "gfi-core"
 version = "0.1.1"
 edition = "2021"
 
@@ -13,3 +13,8 @@ calamine        = { workspace = true }
 rust_xlsxwriter = { workspace = true }
 ureq            = { workspace = true }
 printpdf = "0.7"
+proj4rs = "0.1"
+geo = "0.28"
+geojson = "0.24"
+wkt = "0.10"
+shapefile = { version = "0.6", features = ["geo-types"] }

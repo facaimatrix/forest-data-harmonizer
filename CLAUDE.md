@@ -1,17 +1,17 @@
-# CLAUDE.md — GFB3 Harmonizer
+# CLAUDE.md — GFI Harmonizer
 
 ## What this is
 A standalone **Rust + Tauri v2** desktop app that lets forest-inventory data
-**contributors** wrangle their own datasets into the GFB3 paired-census format
-through a guided set of prompts, then export a **draft** GFB3 dataset (XLSX, CSV,
-PARQUET). It is part of the broader migration of the FACAI / GFB3 tooling from R
+**contributors** wrangle their own datasets into the GFI paired-census format
+through a guided set of prompts, then export a **draft** GFI dataset (XLSX, CSV,
+PARQUET). It is part of the broader migration of the FACAI / GFI tooling from R
 to Rust. The authoritative finalization stays with the curator (separate build).
 
 Curator of record (used in all curation logs): **Vandana Shiva**.
 
 ## Architecture (decided)
 - **One core crate, two thin shells.** All schema, validation, pivot/transform,
-  and log-generation logic lives in a single pure-Rust crate `gfb3-core`
+  and log-generation logic lives in a single pure-Rust crate `gfi-core`
   (Polars-based). The contributor app and the future curator app are thin Tauri
   v2 front-ends over that crate. *Do not fork logic between apps* — the
   draft-vs-authoritative difference is a flag into the same export function.
@@ -19,7 +19,7 @@ Curator of record (used in all curation logs): **Vandana Shiva**.
   suffix (e.g. `_DRAFT`) for humans AND machine-verifiable provenance inside the
   file: parquet footer key-value metadata, an XLSX metadata/properties sheet, a
   CSV header comment line. Record: `build=draft`, app version, schema version,
-  contributor `gfb3_dsn`, timestamp.
+  contributor `gfi_dsn`, timestamp.
 - **Input gate = structural contract, not semantic schema.** Require only: one
   rectangular table per dataset, single header row, consistent row grain, no
   merged cells, no stacked sub-tables. Everything semantic (column meaning,
@@ -29,10 +29,10 @@ Curator of record (used in all curation logs): **Vandana Shiva**.
 
 ## Suggested workspace layout
 ```
-gfb3-harmonizer/
+gfi-harmonizer/
   Cargo.toml              # cargo workspace
   crates/
-    gfb3-core/            # pure Rust lib: schema, validation, transform, logs
+    gfi-core/            # pure Rust lib: schema, validation, transform, logs
   apps/
     contributor/          # Tauri v2 app (draft build)  <-- build first
     curator/              # Tauri v2 app (authoritative build) <-- later
@@ -47,7 +47,7 @@ gfb3-harmonizer/
 - Frontend: whatever the contributor app uses for the wizard UI (table preview,
   column-mapping dropdowns, status-vocabulary editor)
 
-## GFB3 domain invariants (gfb3-core MUST enforce these)
+## GFI domain invariants (gfi-core MUST enforce these)
 These are hard-won rules carried over from the R `facai` pipeline. Express them
 in Polars, not R idioms.
 - **Status is a string the entire pipeline; cast to integer ONLY at export**
@@ -64,7 +64,7 @@ in Polars, not R idioms.
   impute without writing to the log.
 - **Dead trees have `DBH = null`.** Rows with `PrevYR` null AND `Status == "1"`
   are dropped. `Status == "2"` with no DBH is dropped.
-- **When binding multiple files** with non-GFB3 columns, cast all non-GFB3
+- **When binding multiple files** with non-GFI columns, cast all non-GFI
   columns to string.
 
 ## Curation philosophy (encode in UI defaults + log behavior)
@@ -77,7 +77,7 @@ in Polars, not R idioms.
   status/ID change (stale state is a common bug source).
 
 ## What the app outputs
-For each dataset: the GFB3 draft in all three formats (suffixed + provenance-
+For each dataset: the GFI draft in all three formats (suffixed + provenance-
 stamped), a partially-filled metadata sidecar, and a **curation-log skeleton** in
 the fixed template (see docs/DESIGN.md).
 

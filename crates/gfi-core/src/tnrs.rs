@@ -7,11 +7,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
 const TNRS_URL: &str = "https://tnrsapi.xyz/tnrs_api.php";
+/// Official client (R TNRS) batches at 5000; keep under that and PHP post limits.
+pub const TNRS_BATCH_LIMIT: usize = 500;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TnrsRequestBody {
     pub opts: TnrsOpts,
-    pub data: Vec<String>,
+    /// `[id, name]` rows — the API rejects `"id|name"` strings with HTTP 400.
+    pub data: Vec<(u32, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +65,17 @@ pub struct TnrsResultRow {
     pub best_accepted: Option<String>,
     pub ambiguous: bool,
     pub near_duplicates: Vec<String>,
+}
+
+/// Strip wrapping quotes / BOM that leak from Excel or Polars Display.
+pub fn clean_species_label(s: &str) -> String {
+    let t = s.trim().trim_matches('\u{feff}').trim();
+    let t = if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    };
+    t.trim().to_string()
 }
 
 /// Normalize a species label for fuzzy comparison (lowercase, collapse spaces/punct).
@@ -120,13 +134,20 @@ pub fn is_near_duplicate(a: &str, b: &str) -> bool {
 
 /// Build species entries with near-duplicate highlights from raw labels + counts.
 pub fn build_species_entries(counts: &HashMap<String, usize>) -> Vec<SpeciesEntry> {
-    let mut entries: Vec<SpeciesEntry> = counts
-        .iter()
-        .filter(|(k, _)| !k.trim().is_empty())
-        .map(|(original, &row_count)| SpeciesEntry {
+    let mut merged: HashMap<String, usize> = HashMap::new();
+    for (k, &n) in counts {
+        let original = clean_species_label(k);
+        if original.is_empty() {
+            continue;
+        }
+        *merged.entry(original).or_insert(0) += n;
+    }
+    let mut entries: Vec<SpeciesEntry> = merged
+        .into_iter()
+        .map(|(original, row_count)| SpeciesEntry {
             id: 0,
             original: original.clone(),
-            normalized: normalize_species(original),
+            normalized: normalize_species(&original),
             row_count,
             near_duplicates: vec![],
         })
@@ -157,10 +178,12 @@ pub fn build_species_entries(counts: &HashMap<String, usize>) -> Vec<SpeciesEntr
 }
 
 /// Build the JSON body for a TNRS resolve call (`matches=all` for ambiguity UI).
+///
+/// `data` is `[[id, name], ...]` as required by tnrsapi.xyz (R `jsonlite::toJSON(unname(df))`).
 pub fn build_tnrs_request(entries: &[SpeciesEntry]) -> TnrsRequestBody {
     let data = entries
         .iter()
-        .map(|e| format!("{}|{}", e.id, e.original))
+        .map(|e| (e.id as u32, e.original.clone()))
         .collect();
     TnrsRequestBody {
         opts: TnrsOpts::default(),
@@ -177,11 +200,18 @@ pub fn parse_tnrs_response(
     raw: &serde_json::Value,
     entries: &[SpeciesEntry],
 ) -> Result<Vec<TnrsResultRow>, String> {
-    let arr = raw
-        .as_array()
-        .ok_or_else(|| "TNRS response is not a JSON array".to_string())?;
+    let arr = if let Some(a) = raw.as_array() {
+        a.clone()
+    } else if let Some(a) = raw.get("data").and_then(|v| v.as_array()) {
+        a.clone()
+    } else if let Some(msg) = raw.get("error").or_else(|| raw.get("message")) {
+        return Err(format!("TNRS error: {msg}"));
+    } else {
+        return Err("TNRS response is not a JSON array".to_string());
+    };
 
     let mut by_submitted: HashMap<String, Vec<TnrsMatch>> = HashMap::new();
+    let mut by_id: HashMap<u32, Vec<TnrsMatch>> = HashMap::new();
     for item in arr {
         let name_submitted = item
             .get("Name_submitted")
@@ -189,9 +219,6 @@ pub fn parse_tnrs_response(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        if name_submitted.is_empty() {
-            continue;
-        }
         let m = TnrsMatch {
             name_submitted: name_submitted.clone(),
             name_matched: item
@@ -219,12 +246,28 @@ pub fn parse_tnrs_response(
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string()),
         };
-        by_submitted.entry(name_submitted).or_default().push(m);
+        if !name_submitted.is_empty() {
+            by_submitted
+                .entry(name_submitted)
+                .or_default()
+                .push(m.clone());
+        }
+        if let Some(id) = item.get("ID").or_else(|| item.get("id")).and_then(|v| {
+            v.as_u64()
+                .map(|n| n as u32)
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        }) {
+            by_id.entry(id).or_default().push(m);
+        }
     }
 
     let mut rows = Vec::new();
     for e in entries {
-        let matches = by_submitted.get(&e.original).cloned().unwrap_or_default();
+        let matches = by_id
+            .get(&(e.id as u32))
+            .cloned()
+            .or_else(|| by_submitted.get(&e.original).cloned())
+            .unwrap_or_default();
         let mut accepted: Vec<String> = matches
             .iter()
             .filter_map(|m| m.accepted_name.clone())
@@ -283,5 +326,50 @@ mod tests {
         let entries = build_species_entries(&counts);
         let a = entries.iter().find(|e| e.original == "Ficus americana").unwrap();
         assert!(a.near_duplicates.iter().any(|s| s == "Ficus americanus"));
+    }
+
+    #[test]
+    fn request_data_is_id_name_pairs() {
+        let mut counts = HashMap::new();
+        counts.insert("Quercus robur".into(), 3);
+        counts.insert("\"Ficus americana\"".into(), 1);
+        let entries = build_species_entries(&counts);
+        let ficus = entries.iter().find(|e| e.original == "Ficus americana").unwrap();
+        assert_eq!(ficus.id, 2); // sorted by count desc, then name
+        let body = build_tnrs_request(&entries);
+        let json = serde_json::to_value(&body).unwrap();
+        let data = json["data"].as_array().expect("data array");
+        assert_eq!(data.len(), 2);
+        for row in data {
+            let pair = row.as_array().expect("each data row is [id, name]");
+            assert_eq!(pair.len(), 2, "TNRS PHP requires exactly 2 columns per row");
+            assert!(pair[0].as_u64().is_some());
+            assert!(pair[1].as_str().is_some());
+        }
+        assert_eq!(json["opts"]["mode"], "resolve");
+        assert_eq!(json["opts"]["class"], "wfo");
+    }
+
+    #[test]
+    fn parse_matches_by_submitted_id() {
+        let entries = vec![SpeciesEntry {
+            id: 7,
+            original: "Andropogon gerardi".into(),
+            normalized: normalize_species("Andropogon gerardi"),
+            row_count: 1,
+            near_duplicates: vec![],
+        }];
+        let raw = serde_json::json!([{
+            "ID": "7",
+            "Name_submitted": "Andropogon gerardi",
+            "Name_matched": "Andropogon gerardii",
+            "Accepted_name": "Andropogon gerardii",
+            "Overall_score": 0.99,
+            "Taxonomic_status": "Synonym",
+            "Warnings": ""
+        }]);
+        let rows = parse_tnrs_response(&raw, &entries).unwrap();
+        assert_eq!(rows[0].best_accepted.as_deref(), Some("Andropogon gerardii"));
+        assert_eq!(rows[0].matches.len(), 1);
     }
 }

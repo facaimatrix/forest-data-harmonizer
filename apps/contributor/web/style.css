@@ -559,7 +559,7 @@ td.null-cell { color: var(--text-muted); font-style: italic; }
 .fwp-item.done   { background: var(--green-pale); color: var(--green-dark); }
 .fwp-item.active { background: var(--green); color: #fff; font-weight: 600; }
 
-/* ── Field card (one per GFB3 field in wizard) ──────────── */
+/* ── Field card (one per GFI field in wizard) ──────────── */
 .field-card {
   background: var(--surface);
   border: 1px solid var(--border);
@@ -844,6 +844,82 @@ body.convert-workspace #main {
 .convert-outputs code {
   font-size: .8rem;
   word-break: break-all;
+}
+.convert-empty {
+  margin: .35rem 0 0;
+  font-size: .85rem;
+  color: var(--text-muted);
+}
+.convert-file-list {
+  list-style: none;
+  margin: .5rem 0 0;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  max-height: 12rem;
+  overflow: auto;
+}
+.convert-file-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
+  padding: .35rem .55rem;
+  border-bottom: 1px solid var(--border);
+  font-size: .85rem;
+}
+.convert-file-list li:last-child { border-bottom: none; }
+.convert-file-list code {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: .8rem;
+}
+.convert-file-list .btn {
+  padding: .1rem .45rem;
+  font-size: 1rem;
+  line-height: 1;
+}
+.convert-file-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .75rem;
+  margin-top: .4rem;
+}
+.convert-file-count {
+  font-size: .8rem;
+  color: var(--text-muted);
+}
+.convert-hint {
+  margin: 0;
+  font-size: .82rem;
+  color: var(--text-muted);
+}
+.convert-result-block {
+  margin-top: .65rem;
+  padding-top: .55rem;
+  border-top: 1px solid var(--border);
+}
+.convert-result-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .35rem .75rem;
+  align-items: baseline;
+  font-size: .88rem;
+  font-weight: 600;
+}
+.convert-result-meta {
+  font-weight: 400;
+  font-size: .8rem;
+  color: var(--text-muted);
+}
+.convert-error-block {
+  margin-top: .45rem;
+  font-size: .82rem;
+  color: var(--danger, #b42318);
 }
 .plot-map-view {
   display: flex;
