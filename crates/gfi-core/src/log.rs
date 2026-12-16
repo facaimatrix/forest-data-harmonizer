@@ -1,6 +1,7 @@
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
+use crate::lookup::LookupReport;
 use crate::mapping::DatasetMetadata;
 use crate::i18n::curation_label;
 use crate::validation::{Severity, ValidationFinding, ValidationRule};
@@ -74,6 +75,23 @@ impl CurationLog {
                 .collect::<Vec<_>>(),
             "en",
         );
+    }
+
+    /// Record rows a lookup table could not fill, so the gap is not silent.
+    pub fn append_lookup_report(&mut self, report: &LookupReport) {
+        if report.unmatched_rows > 0 {
+            self.notes.push(format!(
+                "[AUTO-FLAGGED] LookupUnmatched ({} source rows) — no lookup entry for {} = {}",
+                report.unmatched_rows,
+                report.key_column,
+                report.unmatched_keys.join(", ")
+            ));
+        }
+        for (column, rows) in &report.blank_values {
+            self.notes.push(format!(
+                "[AUTO-FLAGGED] LookupBlank ({rows} source rows) — lookup has no {column} value"
+            ));
+        }
     }
 
     /// Render to the fixed plain-text template format.

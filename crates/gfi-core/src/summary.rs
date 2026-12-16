@@ -2,6 +2,9 @@
 //!
 //! Replaces the former FISI product. Metrics follow the same alive-stem /
 //! PA conventions as the diagnostic BA/TPH calculations.
+//!
+//! PA may differ between plots, and between trees of one plot (nested
+//! subplots), so each stem is weighted by its own 1/PA.
 
 use polars::prelude::*;
 use std::collections::BTreeMap;
@@ -98,13 +101,63 @@ fn round3(x: f64) -> f64 {
     (x * 1000.0).round() / 1000.0
 }
 
+/// Per-hectare accumulator for one plot census.
+#[derive(Default)]
+pub(crate) struct PlotStock {
+    /// Smallest and largest positive PA seen on any row.
+    area: Option<(f64, f64)>,
+    ba_ha: f64,
+    tph: f64,
+    /// Stems that carry no PA of their own.
+    unsized_ba_m2: f64,
+    unsized_n: u64,
+}
+
+impl PlotStock {
+    pub(crate) fn add_area(&mut self, pa: Option<f64>) {
+        if let Some(pa) = pa.filter(|v| *v > 0.0) {
+            let (lo, hi) = self.area.unwrap_or((pa, pa));
+            self.area = Some((lo.min(pa), hi.max(pa)));
+        }
+    }
+
+    pub(crate) fn add_stem(&mut self, ba_m2: f64, pa: Option<f64>) {
+        self.add_area(pa);
+        match pa.filter(|v| *v > 0.0) {
+            Some(pa) => {
+                self.ba_ha += ba_m2 / pa;
+                self.tph += 1.0 / pa;
+            }
+            None => {
+                self.unsized_ba_m2 += ba_m2;
+                self.unsized_n += 1;
+            }
+        }
+    }
+
+    /// `(BA m²/ha, trees/ha, largest PA)`. `None` when no PA is known, or when
+    /// a stem lacks PA and the plot has several sizes to choose between.
+    pub(crate) fn per_hectare(&self) -> Option<(f64, f64, f64)> {
+        let (lo, hi) = self.area?;
+        if self.unsized_n == 0 {
+            Some((self.ba_ha, self.tph, hi))
+        } else if lo == hi {
+            Some((
+                self.ba_ha + self.unsized_ba_m2 / hi,
+                self.tph + self.unsized_n as f64 / hi,
+                hi,
+            ))
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Default)]
 struct PlotAgg {
     lat: Option<f64>,
     lon: Option<f64>,
-    pa: Option<f64>,
-    ba_sum_m2: f64,
-    n_alive_dbh: u64,
+    stock: PlotStock,
     dbh_sum: f64,
     dbh_n: u64,
     species: BTreeMap<String, u64>,
@@ -131,13 +184,8 @@ fn accumulate_row(df: &DataFrame, i: usize, agg: &mut PlotAgg) {
             }
         }
     }
-    if has_col(df, "PA") {
-        if let Some(v) = col_f64(df, "PA", i) {
-            if v > 0.0 {
-                agg.pa = Some(v);
-            }
-        }
-    }
+    let pa = col_f64(df, "PA", i);
+    agg.stock.add_area(pa);
 
     let st = status_at(df, i);
     match st.as_str() {
@@ -158,10 +206,10 @@ fn accumulate_row(df: &DataFrame, i: usize, agg: &mut PlotAgg) {
         return;
     }
 
-    agg.n_alive_dbh += 1;
+    agg.stock
+        .add_stem(std::f64::consts::PI * (dbh / 200.0).powi(2), pa);
     agg.dbh_sum += dbh;
     agg.dbh_n += 1;
-    agg.ba_sum_m2 += std::f64::consts::PI * (dbh / 200.0).powi(2);
 
     if has_col(df, "Species") {
         let sp = col_str(df, "Species", i);
@@ -218,17 +266,14 @@ pub fn build_plots_summary(df: &DataFrame) -> PolarsResult<DataFrame> {
     let mut n9 = Vec::with_capacity(n);
 
     for ((pid, yr), a) in by_key {
+        let per_ha = a.stock.per_hectare();
         plot_yr.push(format!("{pid}_{yr}"));
         plot_id.push(pid);
         yr_col.push(yr as u32);
         lat.push(a.lat);
         lon.push(a.lon);
-        let (ba_v, tph_v) = match a.pa {
-            Some(pa) if pa > 0.0 => (Some(round3(a.ba_sum_m2 / pa)), Some(round3(a.n_alive_dbh as f64 / pa))),
-            _ => (None, None),
-        };
-        ba.push(ba_v);
-        tph.push(tph_v);
+        ba.push(per_ha.map(|v| round3(v.0)));
+        tph.push(per_ha.map(|v| round3(v.1)));
         dbh_mean.push(if a.dbh_n > 0 {
             Some(round3(a.dbh_sum / a.dbh_n as f64))
         } else {
@@ -287,61 +332,30 @@ pub fn build_dataset_summary(df: &DataFrame, meta: &DatasetMetadata, dsn: &str) 
         accumulate_row(df, i, &mut all);
     }
 
-    // Dataset BA/TPH: sum stem BA over sum of unique plot areas (one PA per plot).
+    // Dataset BA/TPH: area-weighted mean over plot censuses, so repeat
+    // censuses of one plot do not stack on a single area.
     let n_plots = plots.len() as u32;
-    let mut pa_sum = 0.0;
-    let mut ba_sum = 0.0;
-    let mut tph_num = 0.0;
-    let mut tph_den = 0.0;
-    let mut plot_pa: BTreeMap<String, f64> = BTreeMap::new();
-    let mut plot_ba_m2: BTreeMap<String, f64> = BTreeMap::new();
-    let mut plot_n_alive: BTreeMap<String, u64> = BTreeMap::new();
-    for i in 0..df.height() {
-        if !has_col(df, "PlotID") {
-            break;
-        }
-        let pid = col_str(df, "PlotID", i);
-        if pid.trim().is_empty() {
-            continue;
-        }
-        if has_col(df, "PA") {
-            if let Some(pa) = col_f64(df, "PA", i) {
-                if pa > 0.0 {
-                    plot_pa.insert(pid.clone(), pa);
-                }
+    let mut censuses: BTreeMap<(String, i64), PlotAgg> = BTreeMap::new();
+    if has_col(df, "PlotID") {
+        for i in 0..df.height() {
+            let pid = col_str(df, "PlotID", i);
+            if pid.trim().is_empty() {
+                continue;
             }
+            let yr = col_f64(df, "YR", i).map(|y| y.floor() as i64).unwrap_or(0);
+            accumulate_row(df, i, censuses.entry((pid, yr)).or_default());
         }
-        let st = status_at(df, i);
-        if !is_alive(&st) {
-            continue;
-        }
-        let Some(dbh) = col_f64(df, "DBH", i) else { continue };
-        if !dbh.is_finite() || dbh < 0.0 {
-            continue;
-        }
-        *plot_ba_m2.entry(pid.clone()).or_insert(0.0) +=
-            std::f64::consts::PI * (dbh / 200.0).powi(2);
-        *plot_n_alive.entry(pid).or_insert(0) += 1;
     }
-    for (pid, pa) in &plot_pa {
-        pa_sum += pa;
-        if let Some(ba_m2) = plot_ba_m2.get(pid) {
-            ba_sum += ba_m2;
-            tph_num += *plot_n_alive.get(pid).unwrap_or(&0) as f64;
-            tph_den += pa;
-        }
+    let (mut area_sum, mut ba_sum, mut tph_sum) = (0.0, 0.0, 0.0);
+    for (ba_ha, tph_ha, area) in censuses.values().filter_map(|a| a.stock.per_hectare()) {
+        area_sum += area;
+        ba_sum += ba_ha * area;
+        tph_sum += tph_ha * area;
     }
 
-    let ba = if pa_sum > 0.0 {
-        Some(round3(ba_sum / pa_sum))
-    } else {
-        None
-    };
-    let tph = if tph_den > 0.0 {
-        Some(round3(tph_num / tph_den))
-    } else {
-        None
-    };
+    let ba = (area_sum > 0.0).then(|| round3(ba_sum / area_sum));
+    let tph = (area_sum > 0.0).then(|| round3(tph_sum / area_sum));
+
     let dbh_mean = if all.dbh_n > 0 {
         Some(round3(all.dbh_sum / all.dbh_n as f64))
     } else {
@@ -492,6 +506,43 @@ mod tests {
             .into_iter()
             .collect();
         assert!(py.iter().any(|v| v == &Some("P1_2010")));
+    }
+
+    fn stems(yr: &[u32], pa: &[Option<f64>]) -> DataFrame {
+        let n = yr.len();
+        DataFrame::new(vec![
+            Column::from(Series::new("PlotID".into(), vec!["P1"; n])),
+            Column::from(Series::new("YR".into(), yr)),
+            Column::from(Series::new("DBH".into(), vec![20.0f64; n])),
+            Column::from(Series::new("PA".into(), pa)),
+        ])
+        .unwrap()
+    }
+
+    fn first(df: &DataFrame, name: &str) -> Option<f64> {
+        df.column(name).unwrap().f64().unwrap().get(0)
+    }
+
+    #[test]
+    fn nested_subplots_weight_each_stem_by_its_own_area() {
+        let out = build_plots_summary(&stems(&[2010, 2010], &[Some(1.0), Some(0.1)])).unwrap();
+        assert_eq!(first(&out, "TPH"), Some(11.0));
+    }
+
+    #[test]
+    fn stem_without_area_uses_the_only_size_but_not_one_of_several() {
+        let one = build_plots_summary(&stems(&[2010, 2010], &[Some(0.5), None])).unwrap();
+        assert_eq!(first(&one, "TPH"), Some(4.0));
+        let two =
+            build_plots_summary(&stems(&[2010; 3], &[Some(1.0), Some(0.1), None])).unwrap();
+        assert_eq!(first(&two, "TPH"), None);
+    }
+
+    #[test]
+    fn dataset_density_does_not_grow_with_repeat_censuses() {
+        let df = stems(&[2010, 2015], &[Some(0.5), Some(0.5)]);
+        let out = build_dataset_summary(&df, &DatasetMetadata::default(), "d").unwrap();
+        assert_eq!(first(&out, "TPH"), Some(2.0));
     }
 
     #[test]

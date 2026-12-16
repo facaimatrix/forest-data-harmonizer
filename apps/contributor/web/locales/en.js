@@ -221,7 +221,7 @@ window.I18N_LOCALES.en = {
 
   'fields.plotMetaHeading': 'Plot coordinates & area',
   'fields.lookupEnable': 'Load Latitude, Longitude, and/or PA from a separate lookup file',
-  'fields.lookupHint': 'Use this when coordinates live in a separate plot-list file rather than in your main census table. The lookup joins on a raw/native plot ID column before any ID transformations.',
+  'fields.lookupHint': 'Use this when coordinates or plot areas live in a separate file or sheet. The key can be a plot ID, or a plot type / stratum code when plot sizes differ. It is matched against the raw column, before any ID transformations.',
   'fields.lookupFile': 'Lookup file',
   'fields.nativePlotId': 'Native plot ID in this file',
   'fields.joinKey': 'Join key in lookup file',
@@ -444,6 +444,8 @@ window.I18N_LOCALES.en = {
   'error.render': 'Render error: {msg}',
   'error.init': '🔴 App failed to initialize:\n{msg}\n\nStack: {stack}',
   'error.proj4Missing': 'proj4 not loaded — cannot convert CRS',
+  'warning.lookupUnmatched': '{n} rows have no lookup entry ({column}: {keys}); their lookup values are blank.',
+  'warning.lookupBlank': '{n} matched rows have a blank {column} in the lookup table.',
   'error.utmZoneInvalid': 'Enter a valid UTM zone (1–60).',
   'error.tauriInvoke': 'Tauri core.invoke not available.',
   'error.dialogOpen': 'Dialog API not available',

@@ -9,6 +9,7 @@ use thiserror::Error;
 
 use crate::mapping::CensusType;
 use crate::schema::{STATUS_ALIVE, STATUS_DEAD, STATUS_RECRUIT};
+use crate::summary::PlotStock;
 
 fn unidentified_default(locale: &str) -> String {
     crate::i18n::unidentified_species(locale).to_string()
@@ -646,7 +647,7 @@ pub fn build_diagnostic_report(
     } else if !has_col(df, "PA") {
         ba_skip_reason = Some(diagnostic_skip_reason(locale, "pa_missing"));
     } else {
-        let mut map: std::collections::BTreeMap<(String, i64), (f64, f64, u64, f64)> =
+        let mut map: std::collections::BTreeMap<(String, i64), (PlotStock, u64, f64)> =
             std::collections::BTreeMap::new();
         let mut n_alive_with_dbh = 0u64;
         for i in 0..df.height() {
@@ -667,19 +668,15 @@ pub fn build_diagnostic_report(
                 continue;
             }
             let Some(dbh) = col_f64(df, "DBH", i) else { continue };
-            let Some(pa) = col_f64(df, "PA", i) else { continue };
-            if pa <= 0.0 {
-                continue;
-            }
+            let pa = col_f64(df, "PA", i);
             let Some(yr) = col_f64(df, "YR", i) else { continue };
             n_alive_with_dbh += 1;
             let plot = col_str(df, "PlotID", i);
             let key = (plot, yr.floor() as i64);
-            let e = map.entry(key).or_insert((0.0, pa, 0, yr));
-            e.0 += std::f64::consts::PI * (dbh / 200.0).powi(2);
-            e.1 = pa;
-            e.2 += 1;
-            e.3 = yr;
+            let e = map.entry(key).or_insert_with(|| (PlotStock::default(), 0, yr));
+            e.0.add_stem(std::f64::consts::PI * (dbh / 200.0).powi(2), pa);
+            e.1 += 1;
+            e.2 = yr;
         }
         if map.is_empty() {
             ba_skip_reason = Some(if n_alive_with_dbh == 0 {
@@ -688,8 +685,10 @@ pub fn build_diagnostic_report(
                 diagnostic_skip_reason(locale, "ba_aggregate_fail")
             });
         }
-        for ((plot, _), (ba_sum, pa, n, yr)) in map {
-            let ba_ha = ba_sum / pa;
+        for ((plot, _), (stock, n, yr)) in map {
+            let Some((ba_ha, tph_ha, pa)) = stock.per_hectare() else {
+                continue;
+            };
             let flag = if ba_ha >= 100.0 {
                 "critical"
             } else if ba_ha > 50.0 {
@@ -708,7 +707,7 @@ pub fn build_diagnostic_report(
                 yr,
                 n_trees: n,
                 pa,
-                tph: n as f64 / pa,
+                tph: tph_ha,
             });
         }
     }

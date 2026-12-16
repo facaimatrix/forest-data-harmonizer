@@ -8,6 +8,7 @@ use gfi_core::export::{
 };
 use gfi_core::gfi_single::gfi_to_single;
 use gfi_core::log::CurationLog;
+use gfi_core::lookup::{lookup_gaps, LookupReport};
 use gfi_core::mapping::{
     CensusType, ColumnMapping, ContributorMapping, DatasetMetadata, DbhUnit, PaUnit, StatusRemap,
 };
@@ -145,6 +146,7 @@ pub async fn load_file(
         file_path: path,
         mapped_df: None,
         mapping: None,
+        lookup_report: None,
         validation_report: None,
         diagnostic_report: None,
     });
@@ -238,6 +240,8 @@ pub struct ApplyMappingRequest {
 pub struct ApplyMappingResult {
     pub mapped_columns: Vec<String>,
     pub row_count: usize,
+    /// Set when a lookup table left some rows without a value.
+    pub lookup_report: Option<LookupReport>,
 }
 
 #[command]
@@ -317,10 +321,11 @@ pub async fn apply_mapping(
 
     session.mapped_df = Some(mapped_df);
     session.mapping = Some(mapping);
+    session.lookup_report = None;
     session.validation_report = None;
     session.diagnostic_report = None;
 
-    Ok(ApplyMappingResult { mapped_columns, row_count })
+    Ok(ApplyMappingResult { mapped_columns, row_count, lookup_report: None })
 }
 
 // ---------------------------------------------------------------------------
@@ -772,6 +777,9 @@ pub async fn export(
     if let Some(mapping) = &session.mapping {
         log.prefill_from_metadata(&mapping.metadata, &mapping.gfi_dsn);
     }
+    if let Some(report) = &session.lookup_report {
+        log.append_lookup_report(report);
+    }
     if let Some(report) = &session.validation_report {
         log.append_validation_findings(&report.findings, loc);
     }
@@ -813,8 +821,7 @@ pub async fn apply_wide_mapping(
     let session = guard.as_mut().ok_or("no file loaded — call load_file first")?;
 
     // Apply lookup joins first, then regular identity field exprs.
-    let lf = apply_lookup_joins(session.raw_df.clone().lazy(), &request.identity_exprs)
-        .map_err(|e| e)?;
+    let (lf, lookup_report) = apply_lookup_joins(&session.raw_df, &request.identity_exprs)?;
 
     let exprs: Vec<FieldExpr> = request.identity_exprs.iter()
         .filter(|f| f.kind != "lookup")
@@ -832,6 +839,14 @@ pub async fn apply_wide_mapping(
         FieldExpr::Concat  { target_col, .. } => target_col.clone(),
         FieldExpr::YearFromColumn { target_col, .. } => target_col.clone(),
     }).collect();
+    // Lookup-supplied columns (plot area, coordinates, years) must survive the melt too.
+    id_cols.extend(
+        request
+            .identity_exprs
+            .iter()
+            .filter(|f| f.kind == "lookup")
+            .map(|f| f.target_col.clone()),
+    );
     id_cols.push("in_dsn".to_string());
 
     let id_refs: Vec<&str> = id_cols.iter().map(|s| s.as_str()).collect();
@@ -880,10 +895,11 @@ pub async fn apply_wide_mapping(
 
     session.mapped_df = Some(mapped_df);
     session.mapping = Some(mapping);
+    session.lookup_report = lookup_report.clone();
     session.validation_report = None;
     session.diagnostic_report = None;
 
-    Ok(ApplyMappingResult { mapped_columns, row_count })
+    Ok(ApplyMappingResult { mapped_columns, row_count, lookup_report })
 }
 
 // ---------------------------------------------------------------------------
@@ -949,8 +965,7 @@ pub async fn apply_fields_mapping(
     let mut guard = state.session.lock().unwrap();
     let session = guard.as_mut().ok_or("no file loaded — call load_file first")?;
 
-    let lf = apply_lookup_joins(session.raw_df.clone().lazy(), &request.fields)
-        .map_err(|e| e)?;
+    let (lf, lookup_report) = apply_lookup_joins(&session.raw_df, &request.fields)?;
 
     let exprs: Vec<FieldExpr> = request.fields.iter()
         .filter(|f| f.kind != "lookup")
@@ -992,10 +1007,11 @@ pub async fn apply_fields_mapping(
 
     session.mapped_df = Some(mapped_df);
     session.mapping = Some(mapping);
+    session.lookup_report = lookup_report.clone();
     session.validation_report = None;
     session.diagnostic_report = None;
 
-    Ok(ApplyMappingResult { mapped_columns, row_count })
+    Ok(ApplyMappingResult { mapped_columns, row_count, lookup_report })
 }
 
 // ---------------------------------------------------------------------------
@@ -1069,7 +1085,7 @@ pub async fn use_raw_as_gfi(
     session.mapped_df = Some(raw_df);
     session.validation_report = None;
     session.diagnostic_report = None;
-    Ok(ApplyMappingResult { mapped_columns, row_count })
+    Ok(ApplyMappingResult { mapped_columns, row_count, lookup_report: None })
 }
 
 // ---------------------------------------------------------------------------
@@ -1123,9 +1139,11 @@ fn status_remaps_from_input(items: &[StatusRemapInput]) -> Vec<StatusRemap> {
 /// `main_key` = `lookup_key`. `value_cast == "year"` extracts a measurement year;
 /// other lookups are read as Float64 (coordinates, plot area).
 fn apply_lookup_joins(
-    mut lf: polars::prelude::LazyFrame,
+    df: &DataFrame,
     fields: &[FieldExprInput],
-) -> Result<polars::prelude::LazyFrame, String> {
+) -> Result<(polars::prelude::LazyFrame, Option<LookupReport>), String> {
+    let mut lf = df.clone().lazy();
+    let mut report: Option<LookupReport> = None;
     for f in fields.iter().filter(|f| f.kind == "lookup") {
         let path     = f.lookup_path.as_deref().ok_or("lookup requires lookup_path")?;
         let main_key = f.main_key.as_deref().ok_or("lookup requires main_key")?;
@@ -1145,6 +1163,13 @@ fn apply_lookup_joins(
             _ => LookupValueCast::Float,
         };
 
+        let gaps = lookup_gaps(df, &lookup_df, main_key, lk_key, val_col, f.target_col.as_str())
+            .map_err(|e| format!("lookup '{path}': {e}"))?;
+        match report.as_mut() {
+            Some(r) => r.merge(gaps),
+            None => report = Some(gaps),
+        }
+
         lf = join_lookup(
             lf,
             lookup_df,
@@ -1156,7 +1181,7 @@ fn apply_lookup_joins(
         )
         .map_err(|e| e.to_string())?;
     }
-    Ok(lf)
+    Ok((lf, report.filter(|r| !r.is_clean())))
 }
 
 fn parse_gfi_field(s: &str) -> Option<GfiField> {
@@ -1342,6 +1367,7 @@ pub async fn apply_species_resolutions(
         return Ok(ApplyMappingResult {
             mapped_columns,
             row_count,
+            lookup_report: None,
         });
     }
 
@@ -1370,6 +1396,7 @@ pub async fn apply_species_resolutions(
     Ok(ApplyMappingResult {
         mapped_columns,
         row_count,
+        lookup_report: None,
     })
 }
 

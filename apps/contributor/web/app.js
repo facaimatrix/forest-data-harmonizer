@@ -2503,6 +2503,7 @@ async function advanceStep() {
           metadata: buildMetadataPayload(),
         },
       });
+      showMappingWarnings(state.applyResult);
       state.deriveResult = null;
       const hasStatusCol = !!state.fa.status.col;
       if (hasStatusCol) {
@@ -2547,6 +2548,7 @@ async function advanceStep() {
           },
         },
       });
+      showMappingWarnings(state.applyResult);
       state.deriveResult = null;
       if (state.fa.status.col) {
         state.statusMode = 'column';
@@ -2649,6 +2651,19 @@ function collectStep3Dom() {
   const rc = document.querySelector('input[name="census-type"]:checked');
   state.censusType = rc ? rc.value : state.censusType;
   state.gfiDsn = computeDsn();
+}
+
+function showMappingWarnings(result) {
+  const r = result && result.lookup_report;
+  if (!r) return;
+  const parts = [];
+  if (r.unmatched_rows) {
+    parts.push(t('warning.lookupUnmatched', {
+      n: r.unmatched_rows, column: r.key_column, keys: r.unmatched_keys.join(', '),
+    }));
+  }
+  for (const [column, n] of r.blank_values) parts.push(t('warning.lookupBlank', { n, column }));
+  if (parts.length) showError(parts.join(' '));
 }
 
 // ── Build field expressions from fa state ─────────────────────────────────────

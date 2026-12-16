@@ -177,7 +177,7 @@ window.I18N_LOCALES.es = {
   'step3.dsnFormat': 'Formato: in_{iso3}_{lastname}_{year}_{m|s} · in = InterNodes · m = multi-censo · s = censo único',
   'fields.plotMetaHeading': 'Coordenadas y área de parcela',
   'fields.lookupEnable': 'Cargar latitud, longitud y/o PA desde un archivo de referencia separado',
-  'fields.lookupHint': 'Úselo cuando las coordenadas estén en un archivo de lista de parcelas distinto de la tabla principal de censo. La unión usa una columna de ID de parcela nativo antes de cualquier transformación de ID.',
+  'fields.lookupHint': 'Úselo cuando las coordenadas o las áreas de parcela estén en otro archivo u hoja. La clave puede ser el ID de parcela o un código de tipo de parcela / estrato cuando los tamaños difieren. Se compara con la columna original, antes de cualquier transformación de ID.',
   'fields.lookupFile': 'Archivo de referencia',
   'fields.nativePlotId': 'ID de parcela nativo en este archivo',
   'fields.joinKey': 'Clave de unión en el archivo de referencia',
@@ -399,6 +399,8 @@ window.I18N_LOCALES.es = {
   'species.keepOriginal': '(conservar)',
 
   'error.proj4Missing': 'proj4 no cargado — no se puede convertir el SRC',
+  'warning.lookupUnmatched': '{n} filas no tienen entrada en la tabla de búsqueda ({column}: {keys}); sus valores quedan en blanco.',
+  'warning.lookupBlank': '{n} filas coincidentes tienen {column} en blanco en la tabla de búsqueda.',
   'error.utmZoneInvalid': 'Introduzca una zona UTM válida (1–60).',
   'error.tauriInvoke': 'Tauri core.invoke no disponible.',
   'error.dialogOpen': 'API de diálogo no disponible',
