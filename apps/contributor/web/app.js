@@ -208,7 +208,8 @@ const state = {
     lonCol:       '',     // column in lookup file for Longitude
     paCol:        '',     // column in lookup file for PA
   },
-  coordFormat: 'decimal',   // 'decimal' | 'dm' | 'dms'
+  coordNotice: '',
+  coordCheckKey: '',      // lon|lat|country already checked against the country outline
 
   // Wide format step 4 state
   wideStep:    0,            // 0 = select DBH cols, 1 = assign years
@@ -862,15 +863,7 @@ function renderPlotMetaSection() {
               placeholder="${t('fields.phLat')}" style="width:120px" ${fa.lat.col?'disabled':''} />
             <button class="btn btn-ghost" id="open-map-btn" style="font-size:.78rem;padding:.25rem .55rem">${t('fields.mapBtn')}</button>
           </div>
-          ${fa.lat.col ? `
-            <div style="margin-top:.4rem">
-              <label class="fa-sublabel">${t('fields.coordFormat')}</label>
-              <select id="coord-format-sel" class="fa-text-input" style="width:auto;margin-top:.2rem">
-                <option value="decimal" ${state.coordFormat==='decimal'?'selected':''}>${t('fields.coordDecimal')}</option>
-                <option value="dm"      ${state.coordFormat==='dm'     ?'selected':''}>${t('fields.coordDm')}</option>
-                <option value="dms"     ${state.coordFormat==='dms'    ?'selected':''}>${t('fields.coordDms')}</option>
-              </select>
-            </div>` : ''}
+          ${fa.lat.col && fa.lon.col ? `<p class="fa-sublabel" style="margin:.4rem 0 0">${t('coord.autoNote')}</p>` : ''}
         </div>
       </div>` : ''}
       ${showLon ? `<div class="fa-row">
@@ -2091,7 +2084,6 @@ function attachHandlers() {
   bind('fa-lat-lit',  v => { state.fa.lat.literal = v; });
   bind('fa-lon-lit',  v => { state.fa.lon.literal = v; });
   bind('fa-pa-lit',   v => { state.fa.pa.literal  = v; });
-  bindS('coord-format-sel', v => { state.coordFormat = v; render(); });
   el('open-map-btn', btn => btn.addEventListener('click', openMapModal));
 
   // Fixed-area / EXPAN
@@ -2492,6 +2484,7 @@ async function advanceStep() {
       showError(t('nav.reason.yr'));
       return;
     }
+    await checkMappedCoordinates();
     showLoading(t('loading.mapping'));
     try {
       state.applyResult = await invoke('apply_fields_mapping', {
@@ -2503,6 +2496,7 @@ async function advanceStep() {
           metadata: buildMetadataPayload(),
         },
       });
+      showMappingWarnings(state.applyResult);
       state.deriveResult = null;
       const hasStatusCol = !!state.fa.status.col;
       if (hasStatusCol) {
@@ -2530,6 +2524,7 @@ async function advanceStep() {
 
   // Harmonize inventory (wide): pivot
   if (state.step === STEP.INVENTORY && state.dataFormat === 'wide') {
+    await checkMappedCoordinates();
     showLoading(t('loading.pivot'));
     try {
       const wideIdentityExprs = buildFieldExprs().filter(f =>
@@ -2547,6 +2542,7 @@ async function advanceStep() {
           },
         },
       });
+      showMappingWarnings(state.applyResult);
       state.deriveResult = null;
       if (state.fa.status.col) {
         state.statusMode = 'column';
@@ -2649,6 +2645,43 @@ function collectStep3Dom() {
   const rc = document.querySelector('input[name="census-type"]:checked');
   state.censusType = rc ? rc.value : state.censusType;
   state.gfiDsn = computeDsn();
+}
+
+// Re-read the mapped Latitude / Longitude columns against the country outline.
+// Detects UTM zones, swapped axes and DMS-free decimal degrees; originals are
+// kept as {column}_raw. Never blocks mapping: a failure is reported and skipped.
+async function checkMappedCoordinates() {
+  const lat = state.fa.lat.col, lon = state.fa.lon.col;
+  if (!lat || !lon || !state.country) return;
+  const key = [lon, lat, state.country].join('|');
+  if (state.coordCheckKey === key) return;
+  showLoading(t('coord.checking'));
+  try {
+    const r = await invoke('interpret_locations', {
+      request: {
+        x_col: lon, y_col: lat, declared_crs: 'EPSG:4326',
+        country: state.country, boundary_path: null, enable_repairs: true,
+      },
+    });
+    state.coordCheckKey = key;
+    if (state.loadResult && Array.isArray(r.columns)) state.loadResult.columns = r.columns;
+    if (r.warning) state.coordNotice = r.warning;
+  } catch (e) {
+    showError(t('coord.checkFailed', { error: String(e) }));
+  } finally { hideLoading(); }
+}
+
+function showMappingWarnings(result) {
+  const r = result && result.lookup_report;
+  const parts = [];
+  if (state.coordNotice) { parts.push(state.coordNotice); state.coordNotice = ''; }
+  if (r && r.unmatched_rows) {
+    parts.push(t('warning.lookupUnmatched', {
+      n: r.unmatched_rows, column: r.key_column, keys: r.unmatched_keys.join(', '),
+    }));
+  }
+  for (const [column, n] of (r ? r.blank_values : [])) parts.push(t('warning.lookupBlank', { n, column }));
+  if (parts.length) showError(parts.join(' '));
 }
 
 // ── Build field expressions from fa state ─────────────────────────────────────

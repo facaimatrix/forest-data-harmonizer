@@ -5,6 +5,7 @@ pub mod gfi_single;
 pub mod i18n;
 pub mod locations;
 pub mod log;
+pub mod lookup;
 pub mod mapping;
 pub mod reader;
 pub mod schema;
@@ -24,6 +25,7 @@ pub use schema::{
     GateError, GateErrorItem, GfiField, InputGate,
 };
 pub use validation::{validate, ValidateOptions, ValidationReport, ValidationFinding, ValidationRule, Severity, RecommendedAction};
+pub use lookup::{apply_lookup, lookup_gaps, LookupError, LookupReport};
 pub use mapping::{ContributorMapping, ColumnMapping, StatusRemap, CensusType, PaUnit};
 pub use summary::{build_dataset_summary, build_plots_summary};
 pub use transform::{join_lookup, DeriveStatusSummary, FieldExpr, LookupValueCast};
