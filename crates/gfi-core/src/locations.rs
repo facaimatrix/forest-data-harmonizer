@@ -1232,4 +1232,25 @@ mod tests {
         assert_eq!(report.rows[0].x.unwrap(), -86.5);
         assert_eq!(report.rows[0].y.unwrap(), 14.8);
     }
+
+    /// Mapping-step case: UTM columns, declared system left at WGS 84, optionally
+    /// with easting and northing in the wrong columns.
+    #[test]
+    fn utm_is_found_without_a_declared_system_even_when_axes_are_swapped() {
+        let s = LocationSettings {
+            declared_crs: "EPSG:4326".into(),
+            target_crs: "EPSG:4326".into(),
+            enable_repairs: true,
+            ..LocationSettings::default()
+        };
+        let (e, n) = project_xy(-86.8, 14.6, "EPSG:4326", "EPSG:32616").unwrap();
+        let straight = LocationInput { id: "a".into(), x: Some(e), y: Some(n), group_id: Some("g".into()) };
+        let swapped = LocationInput { id: "b".into(), x: Some(n), y: Some(e), group_id: Some("g".into()) };
+        let report = interpret(&[straight, swapped], &country(), &s).unwrap();
+        for row in &report.rows {
+            assert!(row.lon.is_some() && row.lat.is_some(), "{} -> {}", row.id, row.flag);
+            assert!((row.lon.unwrap() - (-86.8)).abs() < 1e-4, "{} -> {} {:?}", row.id, row.flag, row.lon);
+            assert!((row.lat.unwrap() - 14.6).abs() < 1e-4, "{} -> {} {:?}", row.id, row.flag, row.lat);
+        }
+    }
 }

@@ -147,6 +147,7 @@ pub async fn load_file(
         mapped_df: None,
         mapping: None,
         lookup_report: None,
+        coordinate_note: None,
         validation_report: None,
         diagnostic_report: None,
     });
@@ -779,6 +780,9 @@ pub async fn export(
     }
     if let Some(report) = &session.lookup_report {
         log.append_lookup_report(report);
+    }
+    if let Some(note) = &session.coordinate_note {
+        log.notes.push(note.clone());
     }
     if let Some(report) = &session.validation_report {
         log.append_validation_findings(&report.findings, loc);
@@ -1642,6 +1646,9 @@ pub struct InterpretLocationsRequest {
     /// Optional GeoJSON or Shapefile. Empty uses the cached geoBoundaries outline.
     #[serde(default)]
     pub boundary_path: Option<String>,
+    /// Also try swapped axes and a flipped longitude sign (mapping step).
+    #[serde(default)]
+    pub enable_repairs: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -1682,6 +1689,8 @@ pub async fn interpret_locations(
     }
     let country_iso = request.country.trim().to_string();
     let declared = request.declared_crs.trim().to_string();
+    let enable_repairs = request.enable_repairs;
+    let note_context = format!("{y_col}/{x_col} checked against {country_iso}");
     let boundary = request
         .boundary_path
         .map(|p| p.trim().to_string())
@@ -1723,7 +1732,7 @@ pub async fn interpret_locations(
         let settings = gfi_core::locations::LocationSettings {
             declared_crs: declared,
             target_crs: "EPSG:4326".into(),
-            enable_repairs: false,
+            enable_repairs,
             ..gfi_core::locations::LocationSettings::default()
         };
         let report = gfi_core::locations::interpret(&records, &outline, &settings)?;
@@ -1751,6 +1760,13 @@ pub async fn interpret_locations(
         .iter()
         .map(|s| s.to_string())
         .collect();
+    // Tell the curator which columns were rewritten and what was cleared.
+    session.coordinate_note = (report.n_converted > 0 || report.n_outside > 0).then(|| {
+        format!(
+            "[AUTO-FLAGGED] CoordinatesInterpreted — {note_context}: {} converted to WGS 84, {} outside the country and left blank (originals kept as <column>_raw in the source data)",
+            report.n_converted, report.n_outside
+        )
+    });
 
     const MAP_CAP: usize = 20_000;
     let mut flagged = Vec::new();

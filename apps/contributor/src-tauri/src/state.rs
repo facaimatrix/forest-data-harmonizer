@@ -16,6 +16,8 @@ pub struct SessionState {
     pub mapping: Option<ContributorMapping>,
     /// Rows a lookup table could not fill; written to the curation log.
     pub lookup_report: Option<LookupReport>,
+    /// Curation-log line written when coordinates were re-read against the country.
+    pub coordinate_note: Option<String>,
     /// Set after the validation step is run.
     pub validation_report: Option<ValidationReport>,
     /// Facai-style diagnostic report (GFI / GFI).
